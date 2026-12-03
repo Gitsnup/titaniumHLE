@@ -67,6 +67,15 @@ impl ParamTable {
         self.get_type_info(pname);
     }
 
+    /// Like [Self::get_type_info], but returns `None` if the name is not
+    /// recognized.
+    pub fn find(&self, pname: GLenum) -> Option<(ParamType, u8)> {
+        self.0
+            .iter()
+            .find(|&&(pname2, _, _)| pname == pname2)
+            .map(|&(_, type_, count)| (type_, count))
+    }
+
     pub fn contains(&self, pname: GLenum) -> bool {
         self.0.iter().any(|(pname2, _, _)| pname == *pname2)
     }

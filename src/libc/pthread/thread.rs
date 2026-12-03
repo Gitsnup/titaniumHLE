@@ -414,6 +414,23 @@ fn pthread_setschedparam(
     0
 }
 
+fn pthread_setname_np(_env: &mut Environment, _name: ConstPtr<u8>) -> i32 {
+    // This is only used for debugging; there's nothing useful for us to do
+    // with it.
+    log_dbg!("TODO: pthread_setname_np()");
+    0
+}
+
+fn pthread_sigmask(
+    _env: &mut Environment,
+    _how: i32,
+    _set: ConstVoidPtr,
+    _old_set: MutVoidPtr,
+) -> i32 {
+    log_dbg!("TODO: pthread_sigmask()");
+    0
+}
+
 pub const FUNCTIONS: FunctionExports = &[
     export_c_func!(pthread_attr_init(_)),
     export_c_func!(pthread_attr_getdetachstate(_, _)),
@@ -437,4 +454,6 @@ pub const FUNCTIONS: FunctionExports = &[
     export_c_func!(pthread_get_stacksize_np(_)),
     export_c_func!(pthread_getschedparam(_, _, _)),
     export_c_func!(pthread_setschedparam(_, _, _)),
+    export_c_func!(pthread_setname_np(_)),
+    export_c_func!(pthread_sigmask(_, _, _)),
 ];

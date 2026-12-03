@@ -5,10 +5,12 @@
  */
 //! `CGColorSpace.h`
 
+use super::CGFloat;
 use crate::dyld::{export_c_func, ConstantExports, FunctionExports, HostConstant};
 use crate::frameworks::core_foundation::cf_string::CFStringRef;
 use crate::frameworks::core_foundation::{CFRelease, CFRetain, CFTypeRef};
 use crate::frameworks::foundation::ns_string;
+use crate::mem::{ConstPtr, GuestUSize, MutPtr};
 use crate::objc::{msg, objc_classes, ClassExports, HostObject};
 use crate::Environment;
 
@@ -128,6 +130,29 @@ pub const CONSTANTS: ConstantExports = &[
     ),
 ];
 
+fn CGColorSpaceCreateCalibratedRGB(
+    env: &mut Environment,
+    _white_point: ConstPtr<CGFloat>,
+    _black_point: ConstPtr<CGFloat>,
+    _gamut: ConstPtr<CGFloat>,
+) -> CGColorSpaceRef {
+    log_dbg!("TODO: CGColorSpaceCreateCalibratedRGB() (unimplemented, treated as DeviceRGB)");
+    CGColorSpaceCreateDeviceRGB(env)
+}
+fn CGColorSpaceGetBaseColorSpace(_env: &mut Environment, cs: CGColorSpaceRef) -> CGColorSpaceRef {
+    log_dbg!("TODO: CGColorSpaceGetBaseColorSpace() (unimplemented, returning input)");
+    cs
+}
+fn CGColorSpaceGetNumberOfComponents(_env: &mut Environment, _cs: CGColorSpaceRef) -> GuestUSize {
+    3
+}
+fn CGColorSpaceGetColorTableCount(_env: &mut Environment, _cs: CGColorSpaceRef) -> GuestUSize {
+    0
+}
+fn CGColorSpaceGetColorTable(_env: &mut Environment, _cs: CGColorSpaceRef, _table: MutPtr<u8>) {
+    log_dbg!("TODO: CGColorSpaceGetColorTable() on non-indexed colorspace");
+}
+
 pub const FUNCTIONS: FunctionExports = &[
     export_c_func!(CGColorSpaceCreateWithName(_)),
     export_c_func!(CGColorSpaceCreateDeviceRGB()),
@@ -135,4 +160,9 @@ pub const FUNCTIONS: FunctionExports = &[
     export_c_func!(CGColorSpaceRetain(_)),
     export_c_func!(CGColorSpaceRelease(_)),
     export_c_func!(CGColorSpaceGetModel(_)),
+    export_c_func!(CGColorSpaceCreateCalibratedRGB(_, _, _)),
+    export_c_func!(CGColorSpaceGetBaseColorSpace(_)),
+    export_c_func!(CGColorSpaceGetNumberOfComponents(_)),
+    export_c_func!(CGColorSpaceGetColorTableCount(_)),
+    export_c_func!(CGColorSpaceGetColorTable(_, _)),
 ];

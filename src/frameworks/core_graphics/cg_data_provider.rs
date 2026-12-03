@@ -202,7 +202,10 @@ pub(super) fn from_cg_image(env: &mut Environment, cg_image: CGImageRef) -> CGDa
 }
 
 /// Generic interface for host code.
-pub(super) fn borrow_bytes(env: &mut Environment, provider: CGDataProviderRef) -> &[u8] {
+pub(in crate::frameworks) fn borrow_bytes(
+    env: &mut Environment,
+    provider: CGDataProviderRef,
+) -> &[u8] {
     match *env.objc.borrow(provider) {
         CGDataProviderHostObject::DataWithSize { data, size, .. } => {
             env.mem.bytes_at(data.cast(), size)

@@ -559,7 +559,7 @@ fn glTexImage2D(
     type_: GLenum,
     pixels: ConstVoidPtr,
 ) {
-    with_gles2_and_mem(env, |_gles, mem| unsafe {
+    with_gles2_and_mem(env, |gles, mem| unsafe {
         let pixels = if pixels.is_null() {
             ptr::null()
         } else {
@@ -567,7 +567,7 @@ fn glTexImage2D(
             let host = translate_data_pointer(mem, pixels.cast::<u8>(), size).cast::<u8>();
             host.cast()
         };
-        gl21::TexImage2D(
+        gles.tex_image_2d(
             target,
             level,
             internalformat,
@@ -592,14 +592,14 @@ fn glTexSubImage2D(
     type_: GLenum,
     pixels: ConstVoidPtr,
 ) {
-    with_gles2_and_mem(env, |_gles, mem| unsafe {
+    with_gles2_and_mem(env, |gles, mem| unsafe {
         let pixels = if pixels.is_null() {
             ptr::null()
         } else {
             let size = image_size_estimate(width, height, format, type_);
             translate_data_pointer(mem, pixels.cast::<u8>(), size).cast()
         };
-        gl21::TexSubImage2D(
+        gles.tex_sub_image_2d(
             target, level, xoffset, yoffset, width, height, format, type_, pixels,
         )
     });
@@ -615,13 +615,13 @@ fn glCompressedTexImage2D(
     image_size: GLsizei,
     data: ConstVoidPtr,
 ) {
-    with_gles2_and_mem(env, |_gles, mem| unsafe {
+    with_gles2_and_mem(env, |gles, mem| unsafe {
         let data = if data.is_null() {
             ptr::null()
         } else {
             translate_data_pointer(mem, data.cast::<u8>(), image_size.unsigned_abs() as _).cast()
         };
-        gl21::CompressedTexImage2D(
+        gles.compressed_tex_image_2d(
             target,
             level,
             internalformat,

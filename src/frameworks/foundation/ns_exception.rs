@@ -285,4 +285,42 @@ fn NSSetUncaughtExceptionHandler(_env: &mut Environment, handler: MutVoidPtr) {
     );
 }
 
+use super::ns_string;
+use crate::objc::{id, objc_classes, ClassExports};
+
+pub const CLASSES: ClassExports = objc_classes! {
+
+(env, this, _cmd);
+
+@implementation NSException: NSObject
+
++ (())raise:(id)name
+      format:(id)format, ...args {
+    // The guest is raising an Obj-C exception, which we cannot unwind
+    // (SJLJ unwinding is not implemented). Log as much of the message as we
+    // can, then abort like an uncaught exception would.
+    let name = ns_string::to_rust_string(env, name);
+    let format = ns_string::to_rust_string(env, format);
+    let message = crate::libc::stdio::printf::printf_inner::<true, _>(
+        env,
+        |_mem, idx| {
+            if idx as usize == format.len() {
+                b'\0'
+            } else {
+                format.as_bytes()[idx as usize]
+            }
+        },
+        args.start(),
+    );
+    panic!(
+        "Uncaught guest exception \"{}\": {}",
+        name,
+        String::from_utf8_lossy(&message)
+    );
+}
+
+@end
+
+};
+
 pub const FUNCTIONS: FunctionExports = &[export_c_func!(NSSetUncaughtExceptionHandler(_))];
