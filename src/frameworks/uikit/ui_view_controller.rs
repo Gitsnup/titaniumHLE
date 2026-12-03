@@ -311,6 +311,16 @@ pub const CLASSES: ClassExports = objc_classes! {
 
 @end
 
+// A stub that behaves exactly like a plain UIViewController. SDL and some apps
+// only ever use the class object (e.g. for isKindOfClass: checks); they never
+// touch the tab-bar-specific parts.
+@implementation UITabBarController: UIViewController
++ (id)allocWithZone:(NSZonePtr)_zone {
+    let host_object = Box::<UIViewControllerHostObject>::default();
+    env.objc.alloc_object(this, host_object, &mut env.mem)
+}
+@end
+
 };
 
 /// A helper function to resolve suitable NIB name for a `view_controller`

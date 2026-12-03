@@ -308,8 +308,12 @@ impl super::ObjC {
             panic!("No entry found for object {object:?}, it may have already been deallocated");
         };
         let Some(refcount) = entry.refcount.as_mut() else {
-            // Might mean a missing `retain` override.
-            panic!("Attempt to get refcount on static-lifetime object {object:?}!");
+            // Static-lifetime objects (classes, singletons) don't have a
+            // refcount entry. Apps like SDL ones call -retainCount on them;
+            // reporting a huge count is the closest thing to the real
+            // behavior (they can never be deallocated).
+            log_dbg!("Reporting large refcount for static-lifetime object {object:?}");
+            return NonZeroU32::new(0x7fff_ffff).unwrap();
         };
         *refcount
     }
@@ -322,8 +326,10 @@ impl super::ObjC {
             panic!("No entry found for object {object:?}, it may have already been deallocated");
         };
         let Some(refcount) = entry.refcount.as_mut() else {
-            // Might mean a missing `retain` override.
-            panic!("Attempt to increment refcount on static-lifetime object {object:?}!");
+            // In Cocoa, retaining a static-lifetime object (e.g. a class or a
+            // singleton like [UIScreen mainScreen]) is legal and a no-op.
+            log_dbg!("Tolerating retain on static-lifetime object {object:?}");
+            return;
         };
         *refcount = refcount.checked_add(1).unwrap();
     }
@@ -340,8 +346,10 @@ impl super::ObjC {
             panic!("No entry found for object {object:?}, it may have already been deallocated");
         };
         let Some(refcount) = entry.refcount.as_mut() else {
-            // Might mean a missing `release` override.
-            panic!("Attempt to decrement refcount on static-lifetime object {object:?}!");
+            // In Cocoa, releasing a static-lifetime object (e.g. a class or a
+            // singleton) is legal and a no-op.
+            log_dbg!("Tolerating release on static-lifetime object {object:?}");
+            return false;
         };
         if refcount.get() == 1 {
             entry.refcount = None;

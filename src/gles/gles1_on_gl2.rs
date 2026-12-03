@@ -295,6 +295,29 @@ const GET_PARAMS: ParamTable = ParamTable(&[
     (gl21::MAX_VERTEX_UNITS_ARB, ParamType::Int, 1),
 ]);
 
+/// OpenGL ES 2.0 query parameters that don't exist on desktop GL. Some apps
+/// (e.g. SDL-based games probing the GLES2 renderer before falling back to
+/// GLES 1.1) query these even while an ES 1.1 context is current. Real GLES
+/// drivers accept them, so instead of panicking we return zeroed values:
+/// zero shader binary formats / no shader compiler tells SDL to use its
+/// GLES 1.1 (fixed-function) path, which is exactly what we want.
+const ES2_ONLY_GET_PARAMS: ParamTable = ParamTable(&[
+    // GL_*_SHADER_PRECISION (GL_ES 2.0): range + precision, 2 components
+    (0x8DF0, ParamType::Float, 2), // GL_LOW_FLOAT
+    (0x8DF1, ParamType::Float, 2), // GL_MEDIUM_FLOAT
+    (0x8DF2, ParamType::Float, 2), // GL_HIGH_FLOAT
+    (0x8DF3, ParamType::Float, 2), // GL_LOW_INT
+    (0x8DF4, ParamType::Int, 2),   // GL_MEDIUM_INT (real type: Int range)
+    (0x8DF5, ParamType::Int, 2),   // GL_HIGH_INT
+    (0x8DF8, ParamType::Int, 1),   // GL_SHADER_BINARY_FORMATS
+    (0x8DF9, ParamType::Int, 1),   // GL_NUM_SHADER_BINARY_FORMATS
+    (0x8DFA, ParamType::Int, 1),   // GL_SHADER_COMPILER
+    (0x8DFB, ParamType::Int, 1),   // GL_MAX_FRAGMENT_UNIFORM_VECTORS
+    (0x8DFC, ParamType::Int, 1),   // GL_MAX_VARYING_VECTORS
+    (0x8869, ParamType::Int, 1),   // GL_MAX_VERTEX_UNIFORM_VECTORS
+    (0x8B4C, ParamType::Int, 1),   // GL_MAX_VERTEX_ATTRIBS
+]);
+
 const UNSUPPORTED_GET_PARAMS: ParamTable = ParamTable(&[
     (gl21::COMPRESSED_TEXTURE_FORMATS, ParamType::Int, 0), // Dynamically sized
 ]);
@@ -860,6 +883,12 @@ impl GLES for GLES1OnGL2<'_> {
         gl21::DisableClientState(array);
     }
     unsafe fn GetBooleanv(&mut self, pname: GLenum, params: *mut GLboolean) {
+        if let Some((_, count)) = ES2_ONLY_GET_PARAMS.find(pname) {
+            for i in 0..count as usize {
+                *params.add(i) = gl21::FALSE;
+            }
+            return;
+        }
         let (type_, count) = GET_PARAMS.get_type_info(pname);
         match type_ {
             ParamType::Boolean => {
@@ -882,6 +911,12 @@ impl GLES for GLES1OnGL2<'_> {
     }
     // TODO: GetFixedv
     unsafe fn GetFloatv(&mut self, pname: GLenum, params: *mut GLfloat) {
+        if let Some((_, count)) = ES2_ONLY_GET_PARAMS.find(pname) {
+            for i in 0..count as usize {
+                *params.add(i) = 0.0;
+            }
+            return;
+        }
         let (type_, _count) = GET_PARAMS.get_type_info(pname);
         match type_ {
             ParamType::Float | ParamType::FloatSpecial => {
@@ -891,6 +926,12 @@ impl GLES for GLES1OnGL2<'_> {
         }
     }
     unsafe fn GetIntegerv(&mut self, pname: GLenum, params: *mut GLint) {
+        if let Some((_, count)) = ES2_ONLY_GET_PARAMS.find(pname) {
+            for i in 0..count as usize {
+                *params.add(i) = 0;
+            }
+            return;
+        }
         let (type_, _count) = GET_PARAMS.get_type_info(pname);
         // TODO: type conversion
         let allowed_float = type_ == ParamType::Float && pname == gl21::POINT_SIZE_MAX;

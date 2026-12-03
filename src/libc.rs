@@ -13,6 +13,7 @@ mod generic_char;
 
 pub mod arpa;
 pub mod clocale;
+pub mod compiler_rt;
 pub mod crypto;
 pub mod ctype;
 pub mod cxxabi;
@@ -46,6 +47,7 @@ pub mod sys;
 pub mod sysctl;
 pub mod time;
 pub mod unistd;
+pub mod unwind;
 pub mod wchar;
 pub mod zlib;
 
@@ -62,6 +64,8 @@ pub const DYLIB: crate::dyld::HostDylib = crate::dyld::HostDylib {
     function_exports: &[
         arpa::inet::FUNCTIONS,
         clocale::FUNCTIONS,
+        compiler_rt::FUNCTIONS,
+        unwind::FUNCTIONS,
         ctype::FUNCTIONS,
         cxxabi::FUNCTIONS,
         crypto::FUNCTIONS,

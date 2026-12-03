@@ -120,4 +120,5 @@ pub const ENABLED_MODULES: &[&str] = &[
     "touchHLE::gles::gles2_on_gl2",
     "touchHLE::frameworks::opengles::gles2_guest",
     "touchHLE::gles::gles1_on_gl2",
+    "touchHLE::dyld",
 ];

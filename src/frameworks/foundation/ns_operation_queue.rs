@@ -12,7 +12,7 @@
 //! expect it to happen eventually, on the main thread.
 
 use crate::frameworks::foundation::NSInteger;
-use crate::objc::{id, msg, objc_classes, release, ClassExports, NSZonePtr};
+use crate::objc::{id, msg, msg_class, objc_classes, release, ClassExports, NSZonePtr};
 use crate::Environment;
 
 #[derive(Default)]
@@ -20,6 +20,10 @@ struct NSOperationQueueHostObject {
     suspended: bool,
 }
 impl crate::objc::HostObject for NSOperationQueueHostObject {}
+#[derive(Default)]
+pub struct State {
+    main_queue: Option<id>,
+}
 
 #[derive(Default)]
 struct NSOperationHostObject {
@@ -122,6 +126,30 @@ pub const CLASSES: ClassExports = objc_classes! {
 @end
 
 @implementation NSOperationQueue: NSObject
+
++ (id)mainQueue {
+    // Singleton, like UIScreen.mainScreen. Static-lifetime: apps may retain
+    // and release it freely.
+    if let Some(queue) = env.framework_state.foundation.ns_operation_queue.main_queue {
+        queue
+    } else {
+        let new = env.objc.alloc_static_object(
+            this,
+            Box::new(NSOperationQueueHostObject::default()),
+            &mut env.mem
+        );
+        env.framework_state.foundation.ns_operation_queue.main_queue = Some(new);
+        new
+    }
+}
+
++ (id)currentQueue {
+    // Our model is synchronous, so whatever queue the caller has is the one
+    // it's "running on"; approximating this with the main queue is fine for
+    // the apps we support.
+    let main_queue: id = msg_class![env; NSOperationQueue mainQueue];
+    main_queue
+}
 
 + (id)allocWithZone:(NSZonePtr)_zone {
     // Ensure the host object exists even if the app skips -init (or uses a

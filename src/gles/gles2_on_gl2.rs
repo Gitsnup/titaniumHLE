@@ -15,6 +15,12 @@
 //!   the `translate_shader_source` function in
 //!   `frameworks::opengles::gles2_guest`) so that desktop GLSL accepts
 //!   them.
+//! - Texture uploads are routed through [GLES2Active::tex_image_2d],
+//!   [GLES2Active::tex_sub_image_2d] and
+//!   [GLES2Active::compressed_tex_image_2d], which handle guest texture
+//!   formats that desktop GL doesn't understand (BGRA8888, sized ES internal
+//!   formats, PVRTC compressed textures, paletted textures) the same way the
+//!   GLES 1.1 layer does.
 //! - The handful of ES 2.0-specific functions that have no desktop
 //!   equivalent (`glGetShaderPrecisionFormat` etc.) are implemented in the
 //!   guest-facing wrapper (the `frameworks::opengles::gles2_guest` module).
@@ -36,10 +42,17 @@ use super::gles1_on_gl2::GLES1OnGL2Context;
 use super::gles_generic::GLESContext;
 use super::GLES;
 use crate::gles::gl21compat_raw::types::{GLenum, GLint, GLsizei, GLuint};
+use crate::gles::gles11_raw as gles11; // constants only
+use crate::gles::gles11_raw::types::GLvoid;
+use crate::gles::util::PalettedTextureFormat;
 use crate::mem::GuestUSize;
 use crate::window::{GLContext, GLVersion, Window};
 use touchHLE_gl_bindings::gl21compat as gl21;
 use touchHLE_gl_bindings::gl30;
+
+/// `GL_RGB565`: an ES-era sized internal format that some apps pass to
+/// `glTexImage2D`. It doesn't exist in desktop GL 2.1.
+const GL_RGB565: GLenum = 0x8d62;
 
 /// Emulated ES2 "default framebuffer" (framebuffer object 0).
 ///
@@ -561,5 +574,245 @@ impl<'a> GLES2Active<'a> {
         let mut value = 0;
         gl21::GetIntegerv(pname, &mut value);
         value
+    }
+}
+impl<'a> GLES2Active<'a> {
+    /// Handle a guest `glTexImage2D` call, papering over differences between
+    /// the guest's view of OpenGL ES 2.0 and the host's desktop GL 2.1, in
+    /// the same spirit as the GLES 1.1 layer (see [GLES1OnGL2::TexImage2D]).
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn tex_image_2d(
+        &mut self,
+        target: GLenum,
+        level: GLint,
+        internalformat: GLint,
+        width: GLsizei,
+        height: GLsizei,
+        border: GLint,
+        format: GLenum,
+        type_: GLenum,
+        pixels: *const GLvoid,
+    ) {
+        // GL_IMG_texture_format_BGRA8888 doesn't exist on desktop GL, so
+        // swizzle the data to RGBA and upload that instead.
+        if format == gles11::BGRA_EXT && type_ == gles11::UNSIGNED_BYTE {
+            let internalformat = if internalformat as GLenum == gles11::BGRA_EXT {
+                gles11::RGBA as GLint
+            } else {
+                map_es2_internal_format(internalformat)
+            };
+            if pixels.is_null() {
+                gl21::TexImage2D(
+                    target,
+                    level,
+                    internalformat,
+                    width,
+                    height,
+                    border,
+                    gles11::RGBA,
+                    gles11::UNSIGNED_BYTE,
+                    std::ptr::null(),
+                );
+            } else {
+                let count = width as usize * height as usize * 4;
+                let rgba: Vec<u8> =
+                    unsafe { std::slice::from_raw_parts(pixels.cast::<u8>(), count) }
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
+                        .flat_map(|pixel| [pixel[2], pixel[1], pixel[0], pixel[3]])
+                        .collect();
+                gl21::TexImage2D(
+                    target,
+                    level,
+                    internalformat,
+                    width,
+                    height,
+                    border,
+                    gles11::RGBA,
+                    gles11::UNSIGNED_BYTE,
+                    rgba.as_ptr() as *const GLvoid,
+                );
+            }
+            return;
+        }
+        let internalformat = map_es2_internal_format(internalformat);
+        gl21::TexImage2D(
+            target,
+            level,
+            internalformat,
+            width,
+            height,
+            border,
+            format,
+            type_,
+            pixels,
+        );
+    }
+
+    /// Handle a guest `glTexSubImage2D` call.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn tex_sub_image_2d(
+        &mut self,
+        target: GLenum,
+        level: GLint,
+        xoffset: GLint,
+        yoffset: GLint,
+        width: GLsizei,
+        height: GLsizei,
+        format: GLenum,
+        type_: GLenum,
+        pixels: *const GLvoid,
+    ) {
+        // GL_IMG_texture_format_BGRA8888 doesn't exist on desktop GL, so
+        // swizzle the data to RGBA and upload that instead.
+        if format == gles11::BGRA_EXT && type_ == gles11::UNSIGNED_BYTE && !pixels.is_null() {
+            let count = width as usize * height as usize * 4;
+            let rgba: Vec<u8> = unsafe { std::slice::from_raw_parts(pixels.cast::<u8>(), count) }
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .flat_map(|pixel| [pixel[2], pixel[1], pixel[0], pixel[3]])
+                .collect();
+            gl21::TexSubImage2D(
+                target,
+                level,
+                xoffset,
+                yoffset,
+                width,
+                height,
+                gles11::RGBA,
+                gles11::UNSIGNED_BYTE,
+                rgba.as_ptr() as *const GLvoid,
+            );
+            return;
+        }
+        gl21::TexSubImage2D(
+            target, level, xoffset, yoffset, width, height, format, type_, pixels,
+        );
+    }
+
+    /// Handle a guest `glCompressedTexImage2D` call.
+    ///
+    /// Like the GLES 1.1 layer, compressed formats that don't exist on
+    /// desktop GL (PVRTC, paletted textures) are decoded in software and
+    /// uploaded as ordinary uncompressed textures. Unsupported formats are
+    /// tolerated with a warning instead of being forwarded (where they'd
+    /// fail and leave the texture empty) or aborting emulation.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn compressed_tex_image_2d(
+        &mut self,
+        target: GLenum,
+        level: GLint,
+        internalformat: GLenum,
+        width: GLsizei,
+        height: GLsizei,
+        border: GLint,
+        image_size: GLsizei,
+        data: *const GLvoid,
+    ) {
+        let data = unsafe { std::slice::from_raw_parts(data.cast::<u8>(), image_size as usize) };
+
+        // IMG_texture_compression_pvrtc (only on Imagination/Apple GPUs):
+        // decode to RGBA and upload, like the GLES 1.1 layer does.
+        let is_2bit =
+            match internalformat {
+                gles11::COMPRESSED_RGB_PVRTC_2BPPV1_IMG
+                | gles11::COMPRESSED_RGBA_PVRTC_2BPPV1_IMG => Some(true),
+                gles11::COMPRESSED_RGB_PVRTC_4BPPV1_IMG
+                | gles11::COMPRESSED_RGBA_PVRTC_4BPPV1_IMG => Some(false),
+                // Not PVRTC; fall through to the paletted-format handling.
+                _ => None,
+            };
+        if let Some(is_2bit) = is_2bit {
+            let pixels = crate::image::decode_pvrtc(data, is_2bit, width as u32, height as u32);
+            gl21::TexImage2D(
+                target,
+                level,
+                gles11::RGBA as GLint,
+                width,
+                height,
+                border,
+                gles11::RGBA,
+                gles11::UNSIGNED_BYTE,
+                pixels.as_ptr() as *const GLvoid,
+            );
+            return;
+        }
+
+        // OES_compressed_paletted_texture: decompress and upload the palette
+        // entries, like the GLES 1.1 layer does.
+        if let Some(PalettedTextureFormat {
+            index_is_nibble,
+            palette_entry_format,
+            palette_entry_type,
+        }) = PalettedTextureFormat::get_info(internalformat)
+        {
+            let palette_entry_size = match palette_entry_type {
+                gl21::UNSIGNED_BYTE => match palette_entry_format {
+                    gl21::RGB => 3,
+                    gl21::RGBA => 4,
+                    _ => unreachable!(),
+                },
+                gl21::UNSIGNED_SHORT_5_6_5
+                | gl21::UNSIGNED_SHORT_4_4_4_4
+                | gl21::UNSIGNED_SHORT_5_5_5_1 => 2,
+                _ => unreachable!(),
+            };
+            let palette_entry_count = if index_is_nibble { 16 } else { 256 };
+            let palette_size = palette_entry_size * palette_entry_count;
+
+            let index_count = width as usize * height as usize;
+            let (index_word_size, index_word_count) = if index_is_nibble {
+                (1, index_count.div_ceil(2))
+            } else {
+                (4, index_count.div_ceil(4))
+            };
+            let indices_size = index_word_size * index_word_count;
+
+            assert!(level == 0);
+            assert_eq!(data.len(), palette_size + indices_size);
+            let (palette, indices) = data.split_at(palette_size);
+
+            let mut decoded = Vec::<u8>::with_capacity(palette_entry_size * index_count);
+            for i in 0..index_count {
+                let index = if index_is_nibble {
+                    (indices[i / 2] >> ((1 - (i % 2)) * 4)) & 0xf
+                } else {
+                    indices[i]
+                } as usize;
+                let palette_entry = &palette[index * palette_entry_size..][..palette_entry_size];
+                decoded.extend_from_slice(palette_entry);
+            }
+
+            gl21::TexImage2D(
+                target,
+                level,
+                palette_entry_format as _,
+                width,
+                height,
+                border,
+                palette_entry_format,
+                palette_entry_type,
+                decoded.as_ptr() as *const GLvoid,
+            );
+            return;
+        }
+
+        log!(
+            "Warning: GLES2 CompressedTexImage2D with unsupported internal format {:#x}; ignoring it",
+            internalformat
+        );
+    }
+}
+
+/// Map an ES 2.0 internal format to an equivalent that desktop GL 2.1
+/// accepts. Desktop GL 2.1 lacks some sized internal formats that apps may
+/// (sometimes wrongly) pass.
+fn map_es2_internal_format(internalformat: GLint) -> GLint {
+    match internalformat as GLenum {
+        GL_RGB565 => gles11::RGB as GLint,
+        gles11::BGRA_EXT => gles11::RGBA as GLint,
+        _ => internalformat,
     }
 }

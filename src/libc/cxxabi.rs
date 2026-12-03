@@ -34,7 +34,23 @@ fn __cxa_finalize(_env: &mut Environment, d: MutVoidPtr) {
     log!("TODO: __cxa_finalize({:?}) (unimplemented)", d);
 }
 
+fn ___Unwind_SjLj_Register(_env: &mut Environment, _context: MutVoidPtr) {
+    // SJLJ exception bookkeeping. We don't implement exception unwinding, so
+    // this only needs to be a no-op as long as no exception is thrown.
+    log_dbg!("TODO: __Unwind_SjLj_Register() (unimplemented)");
+}
+
+fn ___Unwind_SjLj_Unregister(_env: &mut Environment, _context: MutVoidPtr) {
+    log_dbg!("TODO: __Unwind_SjLj_Unregister() (unimplemented)");
+}
+
+fn ___Unwind_SjLj_Resume(_env: &mut Environment, _context: MutVoidPtr) -> ! {
+    panic!("An exception tried to unwind, which is unimplemented! (SjLj resume)");
+}
+
 pub const FUNCTIONS: FunctionExports = &[
     export_c_func!(__cxa_atexit(_, _, _)),
     export_c_func!(__cxa_finalize(_)),
+    export_c_func!(___Unwind_SjLj_Register(_)),
+    export_c_func!(___Unwind_SjLj_Unregister(_)),
 ];
