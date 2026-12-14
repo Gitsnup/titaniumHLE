@@ -1294,9 +1294,12 @@ fn glGenFramebuffers(env: &mut Environment, n: GLsizei, framebuffers: MutPtr<GLu
     });
 }
 fn glDeleteFramebuffers(env: &mut Environment, n: GLsizei, framebuffers: ConstPtr<GLuint>) {
-    with_gles2_and_mem(env, |_gles, mem| unsafe {
+    with_gles2_and_mem(env, |gles, mem| unsafe {
         let framebuffers = mem.ptr_at(framebuffers, n.unsigned_abs() as _);
         gl30::DeleteFramebuffers(n, framebuffers.cast());
+        for i in 0..n.unsigned_abs() as usize {
+            gles.forget_guest_fbo_name(*framebuffers.add(i));
+        }
     });
 }
 fn glBindFramebuffer(env: &mut Environment, target: GLenum, framebuffer: GLuint) {
@@ -1355,8 +1358,11 @@ fn glGenRenderbuffers(env: &mut Environment, n: GLsizei, renderbuffers: MutPtr<G
     });
 }
 fn glDeleteRenderbuffers(env: &mut Environment, n: GLsizei, renderbuffers: ConstPtr<GLuint>) {
-    with_gles2_and_mem(env, |_gles, mem| unsafe {
+    with_gles2_and_mem(env, |gles, mem| unsafe {
         let renderbuffers = mem.ptr_at(renderbuffers, n.unsigned_abs() as _);
+        for i in 0..n.unsigned_abs() as usize {
+            gles.forget_renderbuffer(*renderbuffers.add(i));
+        }
         gl30::DeleteRenderbuffers(n, renderbuffers.cast());
     });
 }
