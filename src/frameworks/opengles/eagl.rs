@@ -143,8 +143,18 @@ pub const CLASSES: ClassExports = objc_classes! {
     // context) isn't supported by the driver, so skip it in that one case.
     // ES 1.1-on-ES 1.1 sharing (like PvZ's two native contexts) must keep
     // working everywhere, so only skip when both conditions hold.
+    //
+    // The same applies to a GL 3.3 Core context: it cannot share objects with
+    // a GL 2.1 context. Skip sharing when the group's context and the new
+    // context use different profiles.
+    let prev_is_core = prev_context
+        .as_gles2_on_gl2_mut()
+        .is_some_and(|ctx| ctx.is_core_profile());
+    let new_is_core = crate::gles::gles2_on_gl2::GLES2OnGL2Context::prefers_core_context();
+    let profiles_differ = api == kEAGLRenderingAPIOpenGLES2 && prev_is_core != new_is_core;
     if !(api == kEAGLRenderingAPIOpenGLES2
         && crate::gles::gles2_on_gl2::GLES2OnGL2Context::uses_gles3_context())
+        && !profiles_differ
     {
         env.window.as_mut().unwrap().set_share_with_current_context(true);
     }
@@ -588,12 +598,27 @@ unsafe fn present_renderbuffer(env: &mut Environment, drawable: id) {
     // data in RAM, so blit the emulated default framebuffer into the drawable
     // renderbuffer, read it back, and hand it to present_pixels, like the ES 1
     // slow path does.
+    let es2_is_core = gles_ctx
+        .as_gles2_on_gl2_mut()
+        .is_some_and(|ctx| ctx.is_core_profile());
     let fb0_pixels = if let Some(gles2_ctx) = gles_ctx.as_gles2_on_gl2_mut() {
         gles2_ctx.present_and_read_default_framebuffer(env.window.as_mut().unwrap())
     } else {
         None
     };
     if let Some((pixels, w, h)) = fb0_pixels {
+        if es2_is_core {
+            // A GL 3.3 Core context has no fixed-function pipeline, so
+            // present_frame cannot run there. The fullscreen fast path skips
+            // composition, so draw the frame with the window's internal
+            // GL 2.1 context and swap now.
+            env.window
+                .as_mut()
+                .unwrap()
+                .present_rgba_pixels(&pixels, w, h);
+            present_pixels(env, drawable, pixels, w, h);
+            return;
+        }
         present_pixels(env, drawable, pixels, w, h);
         let window = env.window.as_mut().unwrap();
         let mut gles = super::sync_context(
@@ -608,6 +633,23 @@ unsafe fn present_renderbuffer(env: &mut Environment, drawable: id) {
             rotation_matrix,
             virtual_cursor_visible_at,
         );
+        return;
+    }
+
+    if es2_is_core {
+        // The guest never rendered to framebuffer 0, so there is no emulated
+        // default framebuffer to read. Read the drawable renderbuffer into
+        // RAM instead: the fixed-function texture path below needs a pipeline
+        // that a GL 3.3 Core context does not have.
+        let (pixels, w, h) = {
+            let mut gles_boxed = gles_ctx.make_current(env.window.as_mut().unwrap());
+            read_renderbuffer(gles_boxed.as_mut(), Vec::new())
+        };
+        env.window
+            .as_mut()
+            .unwrap()
+            .present_rgba_pixels(&pixels, w, h);
+        present_pixels(env, drawable, pixels, w, h);
         return;
     }
 

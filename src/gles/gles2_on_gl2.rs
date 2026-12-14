@@ -3,7 +3,15 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/.
  */
-//! Implementation of OpenGL ES 2.0 on top of OpenGL 2.1 compatibility profile.
+//! Implementation of OpenGL ES 2.0 on top of OpenGL 2.1 compatibility profile
+//! or OpenGL 3.3 Core profile.
+//!
+//! On desktop, a GL 3.3 Core context is preferred. Core profile matches the
+//! ES 2.0 feature set more closely than the compatibility profile. Guest GLSL
+//! ES 1.00 shaders are translated to GLSL 3.30 (see [crate::gles::gles2_glsl]),
+//! and a default vertex array object is bound because core profile has no
+//! implicit VAO 0. The GL 2.1 backend stays available as a fallback, or when
+//! `TOUCHHLE_FORCE_GL21_CONTEXT=1` is set.
 //!
 //! OpenGL ES 2.0 is a shader-based API that shares most of its entry points
 //! and semantics with desktop OpenGL 2.0+. Rather than re-implementing a
@@ -33,10 +41,12 @@
 //!
 //! The shared GL context is wrapped by a [GLES1OnGL2Context] (see
 //! [GLES2OnGL2Context::inner]), which is used to implement the
-//! [crate::gles::GLESContext] trait. This gives us, for free, the
-//! fixed-function blit used to present frames (and any other internal code
-//! that consumes `Box<dyn GLES>`), which is safe to run in the same context
-//! because the adapter saves and restores the guest's shader state.
+//! [crate::gles::GLESContext] trait. On the GL 2.1 backend this gives us, for
+//! free, the fixed-function blit used to present frames, which is safe to run
+//! in the same context because the adapter saves and restores the guest's
+//! shader state. A GL 3.3 Core context has no fixed-function pipeline, so the
+//! core backend disables that adapter and presents through RAM with the
+//! window's internal GL 2.1 context instead.
 
 use super::gles1_on_gl2::GLES1OnGL2Context;
 use super::gles_generic::GLESContext;
@@ -53,6 +63,10 @@ use touchHLE_gl_bindings::gl30;
 /// `GL_RGB565`: an ES-era sized internal format that some apps pass to
 /// `glTexImage2D`. It doesn't exist in desktop GL 2.1.
 const GL_RGB565: GLenum = 0x8d62;
+
+/// `GL_PROGRAM_POINT_SIZE`/`GL_VERTEX_PROGRAM_POINT_SIZE`: lets a vertex
+/// shader set the point size, as on ES 2.0.
+const GL_PROGRAM_POINT_SIZE: GLenum = 0x8642;
 
 /// Emulated ES2 "default framebuffer" (framebuffer object 0).
 ///
@@ -400,6 +414,12 @@ pub struct GLES2OnGL2Context {
     pub(crate) inner: GLES1OnGL2Context,
     /// State for the emulated ES2 default framebuffer (framebuffer 0).
     default_framebuffer: Gles2DefaultFramebuffer,
+    /// Whether the context is a GL 3.3 Core context. Core profile has no
+    /// fixed-function pipeline and no implicit VAO 0.
+    core_profile: bool,
+    /// Default vertex array object for core profile. Zero until the context
+    /// first becomes current.
+    default_vao: GLuint,
 }
 
 impl GLES2OnGL2Context {
@@ -412,17 +432,67 @@ impl GLES2OnGL2Context {
         cfg!(target_os = "android") || std::env::var_os("TOUCHHLE_FORCE_GLES3_CONTEXT").is_some()
     }
 
+    /// Whether a new context should be a GL 3.3 Core context. False on
+    /// Android and when `TOUCHHLE_FORCE_GL21_CONTEXT=1` is set.
+    pub fn prefers_core_context() -> bool {
+        !Self::uses_gles3_context() && std::env::var_os("TOUCHHLE_FORCE_GL21_CONTEXT").is_none()
+    }
+
     pub fn new(window: &mut Window) -> Result<Self, String> {
-        let version = if Self::uses_gles3_context() {
-            GLVersion::GLES30
-        } else {
-            GLVersion::GL21Compat
-        };
+        if Self::uses_gles3_context() {
+            return Self::new_with_version(window, GLVersion::GLES30);
+        }
+        if Self::prefers_core_context() {
+            match Self::new_with_version(window, GLVersion::GL33Core) {
+                Ok(ctx) => return Ok(ctx),
+                Err(err) => {
+                    log!(
+                        "Warning: could not create a GL 3.3 Core context ({}), falling back to GL 2.1",
+                        err
+                    );
+                }
+            }
+        }
+        Self::new_with_version(window, GLVersion::GL21Compat)
+    }
+
+    fn new_with_version(window: &mut Window, version: GLVersion) -> Result<Self, String> {
+        let core_profile = matches!(version, GLVersion::GL33Core);
         let gl_ctx: GLContext = window.create_gl_context(version)?;
+        let mut inner = GLES1OnGL2Context::new_with_context(gl_ctx);
+        if core_profile {
+            // The fixed-function adapter saves and restores vertex-array
+            // state, which needs a bound VAO on core profile, and it can only
+            // draw with the fixed-function pipeline. Do not use it.
+            inner.save_shader_state = false;
+        }
         Ok(Self {
-            inner: GLES1OnGL2Context::new_with_context(gl_ctx),
+            inner,
             default_framebuffer: Gles2DefaultFramebuffer::default(),
+            core_profile,
+            default_vao: 0,
         })
+    }
+
+    /// Bind the default vertex array object and enable programmable point
+    /// size, as an ES 2.0 driver does. Required before any draw on core
+    /// profile, which has no implicit VAO 0.
+    fn ensure_core_state(&mut self) {
+        if !self.core_profile {
+            return;
+        }
+        unsafe {
+            if self.default_vao == 0 {
+                gl30::GenVertexArrays(1, &mut self.default_vao);
+            }
+            gl30::BindVertexArray(self.default_vao);
+            gl30::Enable(GL_PROGRAM_POINT_SIZE);
+        }
+    }
+
+    /// Whether this context is a GL 3.3 Core context.
+    pub fn is_core_profile(&self) -> bool {
+        self.core_profile
     }
 
     /// Make the shared GL context current for guest-facing GLES2 calls.
@@ -436,11 +506,13 @@ impl GLES2OnGL2Context {
         window: &'win mut Window,
     ) -> GLES2Active<'gl_ctx> {
         self.inner.make_gl_current(window);
+        self.ensure_core_state();
         let (_, _, width, height) = window.viewport();
         self.default_framebuffer.drawable_size = (width, height);
         self.default_framebuffer.sync_on_activate();
         GLES2Active {
             default_framebuffer: &mut self.default_framebuffer,
+            core_profile: self.core_profile,
         }
     }
 
@@ -489,6 +561,8 @@ impl GLESContext for GLES2OnGL2Context {
         &'gl_ctx mut self,
         window: &'win mut Window,
     ) -> Box<dyn GLES + 'gl_ctx> {
+        self.inner.make_gl_current(window);
+        self.ensure_core_state();
         self.inner.make_current(window)
     }
 
@@ -512,9 +586,14 @@ impl GLESContext for GLES2OnGL2Context {
 /// from the same driver.
 pub struct GLES2Active<'a> {
     pub(crate) default_framebuffer: &'a mut Gles2DefaultFramebuffer,
+    pub(crate) core_profile: bool,
 }
 
 impl<'a> GLES2Active<'a> {
+    /// Whether the active context is a GL 3.3 Core context.
+    pub fn is_core_profile(&self) -> bool {
+        self.core_profile
+    }
     /// Access to the guest's color<->depth/stencil renderbuffer pairing map
     /// (used by `glFramebufferRenderbuffer` under the EAGL idiom).
     pub fn default_framebuffer_pairing_mut(
@@ -703,6 +782,44 @@ impl<'a> GLES2Active<'a> {
             }
             return;
         }
+        // Core profile has no GL_ALPHA/GL_LUMINANCE internal formats, but ES
+        // 2.0 apps use them for alpha masks and font atlases. Expand the
+        // pixels to RGBA so those textures keep working.
+        if self.core_profile
+            && type_ == gles11::UNSIGNED_BYTE
+            && matches!(
+                format,
+                gles11::ALPHA | gles11::LUMINANCE | gles11::LUMINANCE_ALPHA
+            )
+        {
+            if pixels.is_null() {
+                gl21::TexImage2D(
+                    target,
+                    level,
+                    gles11::RGBA as GLint,
+                    width,
+                    height,
+                    border,
+                    gles11::RGBA,
+                    gles11::UNSIGNED_BYTE,
+                    std::ptr::null(),
+                );
+            } else {
+                let rgba = expand_to_rgba(pixels.cast(), format, width, height);
+                gl21::TexImage2D(
+                    target,
+                    level,
+                    gles11::RGBA as GLint,
+                    width,
+                    height,
+                    border,
+                    gles11::RGBA,
+                    gles11::UNSIGNED_BYTE,
+                    rgba.as_ptr() as *const GLvoid,
+                );
+            }
+            return;
+        }
         let internalformat = map_es2_internal_format(internalformat);
         gl21::TexImage2D(
             target,
@@ -741,6 +858,30 @@ impl<'a> GLES2Active<'a> {
                 .iter()
                 .flat_map(|pixel| [pixel[2], pixel[1], pixel[0], pixel[3]])
                 .collect();
+            gl21::TexSubImage2D(
+                target,
+                level,
+                xoffset,
+                yoffset,
+                width,
+                height,
+                gles11::RGBA,
+                gles11::UNSIGNED_BYTE,
+                rgba.as_ptr() as *const GLvoid,
+            );
+            return;
+        }
+        // See tex_image_2d: core profile has no GL_ALPHA/GL_LUMINANCE, so
+        // expand those pixels to RGBA.
+        if self.core_profile
+            && type_ == gles11::UNSIGNED_BYTE
+            && !pixels.is_null()
+            && matches!(
+                format,
+                gles11::ALPHA | gles11::LUMINANCE | gles11::LUMINANCE_ALPHA
+            )
+        {
+            let rgba = expand_to_rgba(pixels.cast(), format, width, height);
             gl21::TexSubImage2D(
                 target,
                 level,
@@ -870,6 +1011,48 @@ impl<'a> GLES2Active<'a> {
             "Warning: GLES2 CompressedTexImage2D with unsupported internal format {:#x}; ignoring it",
             internalformat
         );
+    }
+}
+
+/// Expand ES 2.0 `GL_ALPHA`, `GL_LUMINANCE` and `GL_LUMINANCE_ALPHA` pixels
+/// to RGBA, which is the closest format that a GL 3.3 Core profile accepts.
+///
+/// # Safety
+/// `pixels` must point to `width * height` pixels of `format` (two bytes per
+/// pixel for `GL_LUMINANCE_ALPHA`).
+unsafe fn expand_to_rgba(
+    pixels: *const u8,
+    format: GLenum,
+    width: GLsizei,
+    height: GLsizei,
+) -> Vec<u8> {
+    let count = width.max(0) as usize * height.max(0) as usize;
+    match format {
+        gles11::ALPHA => {
+            let src = std::slice::from_raw_parts(pixels, count);
+            let mut out = Vec::with_capacity(count * 4);
+            for &a in src {
+                out.extend_from_slice(&[0, 0, 0, a]);
+            }
+            out
+        }
+        gles11::LUMINANCE => {
+            let src = std::slice::from_raw_parts(pixels, count);
+            let mut out = Vec::with_capacity(count * 4);
+            for &l in src {
+                out.extend_from_slice(&[l, l, l, 255]);
+            }
+            out
+        }
+        gles11::LUMINANCE_ALPHA => {
+            let src = std::slice::from_raw_parts(pixels, count * 2);
+            let mut out = Vec::with_capacity(count * 4);
+            for &[lum, alpha] in src.as_chunks::<2>().0 {
+                out.extend_from_slice(&[lum, lum, lum, alpha]);
+            }
+            out
+        }
+        _ => unreachable!(),
     }
 }
 

@@ -185,6 +185,11 @@ pub enum GLVersion {
     /// (e.g. Android), where the emulation runs on a real ES 3.0 context
     /// instead of a desktop compatibility context.
     GLES30,
+    /// OpenGL 3.3 core profile
+    ///
+    /// Used by the GLES2-on-GL2 layer on desktop. Core profile matches the
+    /// ES 2.0 feature set more closely than the compatibility profile.
+    GL33Core,
 }
 
 pub struct GLContext(sdl2::video::GLContext);
@@ -1219,6 +1224,10 @@ impl Window {
                 attr.set_context_version(3, 0);
                 attr.set_context_profile(sdl2::video::GLProfile::GLES);
             }
+            GLVersion::GL33Core => {
+                attr.set_context_version(3, 3);
+                attr.set_context_profile(sdl2::video::GLProfile::Core);
+            }
         }
 
         let gl_ctx = self.window.gl_create_context()?;
@@ -1281,6 +1290,54 @@ impl Window {
                 )
         };
         gl_ins
+    }
+
+    /// Draw RGBA8 pixels with the internal OpenGL ES context and swap the
+    /// window. Use this when Core Animation composition is skipped (the
+    /// fullscreen `CAEAGLLayer` fast path) and the guest's own context cannot
+    /// run the fixed-function present path (GL 3.3 Core).
+    pub fn present_rgba_pixels(&mut self, pixels: &[u8], width: u32, height: u32) {
+        let matrix = self.rotation_matrix();
+        let (vx, vy, vw, vh) = self.viewport();
+        let viewport = (vx, vy + self.viewport_y_offset(), vw, vh);
+        let virtual_cursor_visible_at = self.virtual_cursor_visible_at();
+
+        unsafe {
+            let mut gl_ctx = self.make_internal_gl_ctx_current();
+
+            use crate::gles::gles11_raw as gles11; // constants only
+
+            let mut texture = 0;
+            gl_ctx.GenTextures(1, &mut texture);
+            gl_ctx.BindTexture(gles11::TEXTURE_2D, texture);
+            gl_ctx.TexImage2D(
+                gles11::TEXTURE_2D,
+                0,
+                gles11::RGBA as _,
+                width as _,
+                height as _,
+                0,
+                gles11::RGBA,
+                gles11::UNSIGNED_BYTE,
+                pixels.as_ptr() as *const _,
+            );
+            gl_ctx.TexParameteri(
+                gles11::TEXTURE_2D,
+                gles11::TEXTURE_MIN_FILTER,
+                gles11::LINEAR as _,
+            );
+            gl_ctx.TexParameteri(
+                gles11::TEXTURE_2D,
+                gles11::TEXTURE_MAG_FILTER,
+                gles11::LINEAR as _,
+            );
+
+            present_frame(gl_ctx.as_mut(), viewport, matrix, virtual_cursor_visible_at);
+
+            gl_ctx.DeleteTextures(1, &texture);
+        }
+
+        self.swap_window();
     }
 
     fn display_splash(&mut self) {

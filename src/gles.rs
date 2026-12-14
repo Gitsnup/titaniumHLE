@@ -25,7 +25,7 @@
 //!   - [gles1_on_gl2] provides an implementation of OpenGL ES 1.1 using OpenGL
 //!     2.1 compatibility profile.
 //!   - [gles2_on_gl2] provides an implementation of OpenGL ES 2.0 using
-//!     OpenGL 2.1 compatibility profile.
+//!     OpenGL 2.1 compatibility profile or OpenGL 3.3 Core profile.
 //!   - There might be more in future.
 //! - [gles11_raw] provides raw bindings for OpenGL ES 1.1 generated from the
 //!   Khronos API headers. **The function bindings are only for use within this
@@ -67,6 +67,7 @@
 
 pub mod gles1_native;
 pub mod gles1_on_gl2;
+pub mod gles2_glsl;
 pub mod gles2_on_gl2;
 mod gles_generic;
 pub mod present;
@@ -169,7 +170,7 @@ pub fn create_gles1_ctx_no_parent_stack(
 pub fn create_gles2_ctx(env: &mut Environment) -> Box<dyn GLESContext> {
     env.on_parent_stack_in_coroutine(|window, _options| {
         assert!(window.on_main_stack());
-        log!("Creating an OpenGL ES 2.0 context (GLES2-on-GL2):");
+        log!("Creating an OpenGL ES 2.0 context (GLES2-on-GL2/GL3):");
         match GLES2OnGL2Context::new(window) {
             Ok(ctx) => {
                 log!("=> Success!");

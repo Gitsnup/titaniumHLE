@@ -678,7 +678,7 @@ fn glShaderSource(
     string: ConstPtr<ConstPtr<u8>>,
     length: ConstPtr<GLint>,
 ) {
-    with_gles2_and_mem(env, |_gles, mem| unsafe {
+    with_gles2_and_mem(env, |gles, mem| unsafe {
         if count < 0 || string.is_null() {
             return;
         }
@@ -715,6 +715,17 @@ fn glShaderSource(
             // On a real ES 3.0 host, GLSL ES 1.00 sources are valid as-is;
             // the desktop translation would actually break them.
             concatenated.clone()
+        } else if gles.is_core_profile() {
+            // A GL 3.3 Core context only accepts the core GLSL dialect.
+            // `samplerExternalOES` has no core equivalent; use a normal
+            // sampler, like the GL 2.1 translation does.
+            let source = concatenated.replace("samplerExternalOES", "sampler2D");
+            let mut shader_type: GLint = 0;
+            gl21::GetShaderiv(shader, gl21::SHADER_TYPE, &mut shader_type);
+            crate::gles::gles2_glsl::translate_glsl_es_to_330(
+                &source,
+                shader_type as GLenum == gl21::VERTEX_SHADER,
+            )
         } else {
             translate_shader_source(&concatenated)
         };
