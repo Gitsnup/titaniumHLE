@@ -89,6 +89,10 @@ pub struct Gles2DefaultFramebuffer {
     /// names (desktop GL keeps FBO and RBO names in separate namespaces, so
     /// a guest FBO and a host renderbuffer can share the same numeric name).
     guest_fbo_names: std::collections::HashSet<GLuint>,
+    /// Drawable size in pixels, captured when the context is made current.
+    /// Used as a fallback size for the emulated default framebuffer when the
+    /// guest binds framebuffer 0 with no renderbuffer bound.
+    drawable_size: (GuestUSize, GuestUSize),
 }
 
 impl Gles2DefaultFramebuffer {
@@ -110,7 +114,12 @@ impl Gles2DefaultFramebuffer {
                 self.color_renderbuffer = rb;
                 self.depth_stencil_renderbuffer = ds;
             }
-            let old_binding = self.get_binding(gl30::DRAW_FRAMEBUFFER_BINDING);
+            // The guest may have a renderbuffer and both framebuffer
+            // bindings in use. Internal calls must not disturb them, or
+            // `presentRenderbuffer:` cannot find the drawable's renderbuffer.
+            let old_draw_binding = self.get_binding(gl30::DRAW_FRAMEBUFFER_BINDING);
+            let old_read_binding = self.get_binding(gl30::READ_FRAMEBUFFER_BINDING);
+            let old_renderbuffer_binding = self.get_binding(gl21::RENDERBUFFER_BINDING_EXT);
             gl30::BindFramebuffer(gl30::FRAMEBUFFER, self.fbo);
             gl30::BindRenderbuffer(gl30::RENDERBUFFER, self.color_renderbuffer);
             gl30::RenderbufferStorage(
@@ -148,7 +157,9 @@ impl Gles2DefaultFramebuffer {
                     height
                 );
             }
-            gl30::BindFramebuffer(gl30::FRAMEBUFFER, old_binding as GLuint);
+            gl30::BindRenderbuffer(gl21::RENDERBUFFER_EXT, old_renderbuffer_binding as GLuint);
+            gl30::BindFramebuffer(gl30::READ_FRAMEBUFFER, old_read_binding as GLuint);
+            gl30::BindFramebuffer(gl30::DRAW_FRAMEBUFFER, old_draw_binding as GLuint);
         }
         self.size = size;
     }
@@ -165,7 +176,7 @@ impl Gles2DefaultFramebuffer {
             }
             _ => {}
         }
-        let size = unsafe {
+        let mut size = unsafe {
             let rb = self.get_binding(gl21::RENDERBUFFER_BINDING_EXT);
             if rb == 0 {
                 (0, 0)
@@ -178,6 +189,16 @@ impl Gles2DefaultFramebuffer {
                 )
             }
         };
+        if size == (0, 0) {
+            // No renderbuffer bound: keep the current size, or use the
+            // drawable's size. Otherwise framebuffer 0 would map to the real
+            // window framebuffer, whose content we cannot composite.
+            size = if self.size != (0, 0) {
+                self.size
+            } else {
+                self.drawable_size
+            };
+        }
         if framebuffer == 0 && size != (0, 0) {
             self.allocate(size);
         }
@@ -293,9 +314,13 @@ impl Gles2DefaultFramebuffer {
     }
 
     unsafe fn get_renderbuffer_parameter(&self, renderbuffer: GLuint, pname: GLenum) -> GLint {
+        // Save and restore the binding: the guest's binding is read later to
+        // find the drawable on present.
+        let old_binding = self.get_binding(gl21::RENDERBUFFER_BINDING_EXT);
         let mut value = 0;
         gl30::BindRenderbuffer(gl21::RENDERBUFFER_EXT, renderbuffer);
         gl30::GetRenderbufferParameteriv(gl21::RENDERBUFFER_EXT, pname, &mut value);
+        gl30::BindRenderbuffer(gl21::RENDERBUFFER_EXT, old_binding as GLuint);
         value
     }
 
@@ -303,9 +328,11 @@ impl Gles2DefaultFramebuffer {
     /// should be the renderbuffer currently bound to `GL_RENDERBUFFER`
     /// (i.e. the drawable's renderbuffer, as far as the guest is concerned).
     fn blit_to_renderbuffer(&mut self, renderbuffer: GLuint) {
-        if self.current_guest_framebuffer == renderbuffer {
+        if renderbuffer != 0 && self.current_guest_framebuffer == renderbuffer {
             // EAGL idiom: the drawable's renderbuffer *is* the guest's draw
-            // target, so the frame content is already in it.
+            // target, so the frame content is already in it. (The zero check
+            // matters: guest framebuffer 0 with no renderbuffer bound must
+            // not match this case.)
             return;
         }
         if self.fbo == 0 {
@@ -323,7 +350,13 @@ impl Gles2DefaultFramebuffer {
         if width == 0 || height == 0 {
             return;
         }
-        self.allocate((width, height));
+        // Do not reallocate the default framebuffer here: it holds the frame
+        // we are about to present, and resizing destroys the contents. If
+        // the sizes differ (e.g. right after a resize), the blit scales.
+        let (src_width, src_height) = self.size;
+        if src_width == 0 || src_height == 0 {
+            return;
+        }
         unsafe {
             let old_draw = self.get_binding(gl30::DRAW_FRAMEBUFFER_BINDING);
             let old_read = self.get_binding(gl30::READ_FRAMEBUFFER_BINDING);
@@ -344,8 +377,8 @@ impl Gles2DefaultFramebuffer {
             gl30::BlitFramebuffer(
                 0,
                 0,
-                self.size.0 as GLint,
-                self.size.1 as GLint,
+                src_width as GLint,
+                src_height as GLint,
                 0,
                 0,
                 width as GLint,
@@ -393,7 +426,6 @@ impl GLES2OnGL2Context {
     }
 
     /// Make the shared GL context current for guest-facing GLES2 calls.
-    /// Make the shared GL context current for guest-facing GLES2 calls.
     ///
     /// Unlike [GLESContext::make_current] (which prepares the context for a
     /// fixed-function blit and saves shader state), this leaves the guest's
@@ -404,6 +436,8 @@ impl GLES2OnGL2Context {
         window: &'win mut Window,
     ) -> GLES2Active<'gl_ctx> {
         self.inner.make_gl_current(window);
+        let (_, _, width, height) = window.viewport();
+        self.default_framebuffer.drawable_size = (width, height);
         self.default_framebuffer.sync_on_activate();
         GLES2Active {
             default_framebuffer: &mut self.default_framebuffer,
@@ -530,6 +564,38 @@ impl<'a> GLES2Active<'a> {
         self.default_framebuffer.guest_fbo_names.insert(framebuffer);
     }
 
+    /// Forget a framebuffer name the guest deleted with
+    /// `glDeleteFramebuffers`. If the name is not forgotten, a renderbuffer
+    /// that later reuses the same numeric name is misrouted as a guest FBO.
+    pub fn forget_guest_fbo_name(&mut self, framebuffer: GLuint) {
+        let dfb = &mut self.default_framebuffer;
+        dfb.guest_fbo_names.remove(&framebuffer);
+        if dfb.current_guest_framebuffer == framebuffer {
+            // Deleting the bound framebuffer reverts the binding to the
+            // default framebuffer, as on a real driver.
+            dfb.bind(gl30::FRAMEBUFFER, 0);
+        }
+    }
+
+    /// Forget a renderbuffer the guest deleted with `glDeleteRenderbuffers`,
+    /// so the wrapper framebuffer and the recorded color/stencil pairing do
+    /// not outlive it. The host framebuffer object is deleted, which prevents
+    /// a leak.
+    pub fn forget_renderbuffer(&mut self, renderbuffer: GLuint) {
+        let dfb = &mut self.default_framebuffer;
+        if let Some(fbo) = dfb.framebuffer_wrappers.remove(&renderbuffer) {
+            unsafe {
+                gl30::DeleteFramebuffers(1, &fbo);
+            }
+        }
+        dfb.color_stencil_pairs.remove(&renderbuffer);
+        dfb.color_stencil_pairs
+            .retain(|_, stencil| *stencil != renderbuffer);
+        if dfb.current_guest_framebuffer == renderbuffer {
+            dfb.bind(gl30::FRAMEBUFFER, 0);
+        }
+    }
+
     /// Read the emulated default framebuffer's pixels as RGBA (converts from
     /// the internal BGRA layout), for the layer-compositing present path.
     /// Returns `(pixels, width, height)`, or `None` if nothing was ever bound.
@@ -579,7 +645,8 @@ impl<'a> GLES2Active<'a> {
 impl<'a> GLES2Active<'a> {
     /// Handle a guest `glTexImage2D` call, papering over differences between
     /// the guest's view of OpenGL ES 2.0 and the host's desktop GL 2.1, in
-    /// the same spirit as the GLES 1.1 layer (see [GLES1OnGL2::TexImage2D]).
+    /// the same spirit as the GLES 1.1 layer (see
+    /// `GLES1OnGL2Context::TexImage2D`).
     #[allow(clippy::too_many_arguments)]
     pub unsafe fn tex_image_2d(
         &mut self,
