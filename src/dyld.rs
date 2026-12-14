@@ -752,7 +752,7 @@ impl Dyld {
 
         let info = stubs.dyld_indirect_symbol_info.as_ref().unwrap();
 
-        let offset黨 = svc_pc - stubs.addr;
+        let offset = svc_pc - stubs.addr;
         assert!(offset.is_multiple_of(info.entry_size));
         let idx = (offset / info.entry_size) as usize;
 
