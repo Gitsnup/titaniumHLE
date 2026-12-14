@@ -23,9 +23,9 @@ use crate::mem::ConstPtr;
 /// function names shared between ES 1.1 and ES 2.0 (e.g. `glDrawElements`),
 /// and ES 2.0-only names, against [FUNCTION_EXPORTS_ES2_FIRST] instead — see
 /// `dyld::search_host_gl_functions`. The dylib itself only exports the ES 1.1
-/// list so that the two lists never contain duplicate exports.
-pub const FUNCTION_EXPORTS_ES1_FIRST: crate::dyld::FunctionExportsList =
-    &[gles_guest::FUNCTIONS, gles2_guest::FUNCTIONS];
+/// list so that the two lists never contain duplicate exports; ES 2.0-only
+/// names are still found by `dyld::search_host_gl_functions`.
+pub const FUNCTION_EXPORTS: crate::dyld::FunctionExportsList = &[gles_guest::FUNCTIONS];
 pub const FUNCTION_EXPORTS_ES2_FIRST: crate::dyld::FunctionExportsList =
     &[gles2_guest::FUNCTIONS, gles_guest::FUNCTIONS];
 
@@ -34,7 +34,7 @@ pub const DYLIB: crate::dyld::HostDylib = crate::dyld::HostDylib {
     aliases: &[],
     class_exports: &[eagl::CLASSES],
     constant_exports: &[eagl::CONSTANTS],
-    function_exports: FUNCTION_EXPORTS_ES1_FIRST,
+    function_exports: FUNCTION_EXPORTS,
 };
 
 #[derive(Default)]

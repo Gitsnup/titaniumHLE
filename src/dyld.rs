@@ -192,18 +192,21 @@ where
 ///
 /// Apps that require OpenGL ES 2.0 ([GLES2_PREFERRED]) use this so that
 /// function names shared between ES 1.1 and ES 2.0 (e.g. `glDrawElements`)
-/// resolve to the ES 2.0 implementations.
+/// resolve to the ES 2.0 implementations. ES 2.0-only names (e.g.
+/// `glCreateShader`) are found even when [GLES2_PREFERRED] is false: the
+/// dylib export list holds the ES 1.1 functions only, so that no function is
+/// exported twice, and an app can create an ES 2.0 context without declaring
+/// the `opengles-2` capability.
 pub fn search_host_gl_functions(symbol: &str) -> Option<&'static (&'static str, HostFunction)> {
     use std::sync::atomic::Ordering;
+    let gl_lists = crate::frameworks::opengles::FUNCTION_EXPORTS_ES2_FIRST;
     if GLES2_PREFERRED.load(Ordering::SeqCst) {
-        if let Some(found) = search_lists(
-            crate::frameworks::opengles::FUNCTION_EXPORTS_ES2_FIRST,
-            symbol,
-        ) {
+        if let Some(found) = search_lists(gl_lists, symbol) {
             return Some(found);
         }
     }
     search_host_dylibs(|dylib| dylib.function_exports, symbol)
+        .or_else(|| search_lists(gl_lists, symbol))
 }
 
 /// Helper for working with [ClassExports]/[ConstantExports]/[FunctionExports].
@@ -517,9 +520,7 @@ impl Dyld {
             {
                 // Often used for C++ RTTI
                 Ptr::from_bits(external_addr)
-            } else if let Some((symbol, _)) =
-                search_host_dylibs(|dylib| dylib.function_exports, name)
-            {
+            } else if let Some((symbol, _)) = search_host_gl_functions(name) {
                 // We want the same symbol name to always point to the same
                 // function.
                 let trampoline_ptr = self
@@ -588,7 +589,7 @@ impl Dyld {
                 }
             }
 
-            if let Some((symbol, _)) = search_host_dylibs(|dylib| dylib.function_exports, symbol) {
+            if let Some((symbol, _)) = search_host_gl_functions(symbol) {
                 // We want the same symbol name to always point to the same
                 // function. It could point to a specific stub entry, but it's
                 // easier to just create a new function and point all the stub
@@ -751,7 +752,7 @@ impl Dyld {
 
         let info = stubs.dyld_indirect_symbol_info.as_ref().unwrap();
 
-        let offset = svc_pc - stubs.addr;
+        let offset黨 = svc_pc - stubs.addr;
         assert!(offset.is_multiple_of(info.entry_size));
         let idx = (offset / info.entry_size) as usize;
 
@@ -780,20 +781,7 @@ impl Dyld {
             return None;
         }
 
-        let resolved = if GLES2_PREFERRED.load(std::sync::atomic::Ordering::SeqCst)
-            && search_lists(
-                crate::frameworks::opengles::FUNCTION_EXPORTS_ES2_FIRST,
-                symbol,
-            )
-            .is_some()
-        {
-            search_lists(
-                crate::frameworks::opengles::FUNCTION_EXPORTS_ES2_FIRST,
-                symbol,
-            )
-        } else {
-            search_host_dylibs(|dylib| dylib.function_exports, symbol)
-        };
+        let resolved = search_host_gl_functions(symbol);
         if let Some(&(symbol, f)) = resolved {
             // Allocate an SVC ID for this host function
             let idx: u32 = self.linked_host_functions.len().try_into().unwrap();
