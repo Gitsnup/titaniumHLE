@@ -49,11 +49,13 @@ fn main() {
             build.profile("Release");
         }
         if os.eq_ignore_ascii_case("android") {
-            // The Android NDK r25c libc++ has no <format> header. Define a
-            // fake macOS deployment target below 13.3 so common/alformat.hpp
-            // uses OpenAL Soft's bundled fmt instead of std::format. The value
-            // must stay at 11.0 or above to keep common/atomic.h on modern
-            // std::atomic::wait instead of its pre-macOS 11 workaround.
+            // Use OpenAL Soft's bundled fmt instead of std::format on Android,
+            // so the build does not depend on the NDK libc++ having a complete
+            // <format> header (older NDKs such as r25c do not). Define a fake
+            // macOS deployment target below 13.3 so common/alformat.hpp picks
+            // fmt. The value must stay at 11.0 or above to keep
+            // common/atomic.h on std::atomic::wait instead of its pre-macOS 11
+            // workaround.
             build.cxxflag("-DMAC_OS_X_VERSION_MIN_REQUIRED=120000");
         }
 

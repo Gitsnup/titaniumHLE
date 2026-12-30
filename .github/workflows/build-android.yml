@@ -84,17 +84,17 @@ jobs:
       uses: actions/cache@v3
       with:
         path: android-ndk
-        key: android-ndk-r25c
+        key: android-ndk-r27c
     - if: ${{ steps.cache-android-ndk.outputs.cache-hit != 'true' }}
       name: Download Android NDK
-      run: curl -L -o android-ndk-r25c-linux.zip "https://dl.google.com/android/repository/android-ndk-r25c-linux.zip"
+      run: curl -L -o android-ndk-r27c-linux.zip "https://dl.google.com/android/repository/android-ndk-r27c-linux.zip"
     - if: ${{ steps.cache-android-ndk.outputs.cache-hit != 'true' }}
       # The NDK contains symlinks that resolve via other symlinks (e.g.
       # `ld` -> `ld.lld`), which 7-Zip refuses as "dangerous links", so use
       # `unzip`, which recreates zip symlinks without that restriction.
-      run: unzip -q android-ndk-r25c-linux.zip -d android-ndk
+      run: unzip -q android-ndk-r27c-linux.zip -d android-ndk
     - name: Link Android NDK
-      run: ln -s $PWD'/android-ndk/android-ndk-r25c' $ANDROID_SDK_ROOT'/ndk/25.2.9519653'
+      run: ln -s $PWD'/android-ndk/android-ndk-r27c' $ANDROID_SDK_ROOT'/ndk/27.2.12479018'
     # Why isn't there a command for this?
     - name: Generate local.properties file
       run: echo 'sdk.dir='$ANDROID_SDK_ROOT > android/local.properties
@@ -113,7 +113,7 @@ jobs:
       run: cd android && ../gradle/gradle-8.11.1/bin/gradle assembleRelease assembleDebug && mv app/build/outputs/apk/release/app-release.apk ../touchHLE.apk && mv app/build/outputs/apk/debug/app-debug.apk ../touchHLE_debug.apk
       env:
         # The version should match the ndkVersion defined in `android\app\build.gradle`
-        ANDROID_NDK_ROOT: '/usr/local/lib/android/sdk/ndk/25.2.9519653'
+        ANDROID_NDK_ROOT: '/usr/local/lib/android/sdk/ndk/27.2.12479018'
         CMAKE: ${{ github.workspace }}/vendor/cmake/bin/cmake
     - uses: actions/upload-artifact@v4
       with:
