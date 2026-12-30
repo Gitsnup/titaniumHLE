@@ -84,6 +84,19 @@ pub unsafe fn present_frame(
     gles.LoadIdentity();
 
     // Display virtual cursor
+    present_virtual_cursor(gles, viewport, virtual_cursor_visible_at);
+}
+
+/// Draw the virtual cursor (if visible) on the current framebuffer. The
+/// projection and modelview matrices must be identity and the viewport must
+/// already be set to `viewport`.
+pub unsafe fn present_virtual_cursor(
+    gles: &mut dyn GLES,
+    viewport: (u32, u32, u32, u32),
+    virtual_cursor_visible_at: Option<(f32, f32, bool)>,
+) {
+    use gles11::types::*;
+
     if let Some((x, y, pressed)) = virtual_cursor_visible_at {
         let (vx, vy, vw, vh) = viewport;
         let x = x - vx as f32;
@@ -98,11 +111,14 @@ pub unsafe fn present_frame(
 
         let radius = 10.0;
 
-        let mut vertices = vertices;
+        let mut vertices: [f32; 12] = [
+            -1.0, -1.0, -1.0, 1.0, 1.0, -1.0, 1.0, -1.0, -1.0, 1.0, 1.0, 1.0,
+        ];
         for i in (0..vertices.len()).step_by(2) {
             vertices[i] = (vertices[i] * radius + x) / (vw as f32 / 2.0) - 1.0;
             vertices[i + 1] = 1.0 - (vertices[i + 1] * radius + y) / (vh as f32 / 2.0);
         }
+        gles.EnableClientState(gles11::VERTEX_ARRAY);
         gles.VertexPointer(2, gles11::FLOAT, 0, vertices.as_ptr() as *const GLvoid);
         gles.DrawArrays(gles11::TRIANGLES, 0, 6);
     }

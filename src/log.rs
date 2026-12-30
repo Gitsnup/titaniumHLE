@@ -8,6 +8,25 @@
 use std::fs::File;
 use std::sync::LazyLock;
 
+/// Write a line to Android's logcat without going through SDL. Using SDL's
+/// logging would call Java through JNI, which is not safe from a coroutine
+/// stack (and not safe during a panic).
+#[cfg(target_os = "android")]
+pub(crate) fn android_log(message: &str) {
+    use std::ffi::CString;
+    use std::os::raw::{c_char, c_int};
+    extern "C" {
+        fn __android_log_write(prio: c_int, tag: *const c_char, text: *const c_char) -> c_int;
+    }
+    let message = message.replace('\0', " ");
+    if let Ok(text) = CString::new(message) {
+        let tag = b"SDL/APP\0";
+        unsafe {
+            __android_log_write(4, tag.as_ptr() as *const c_char, text.as_ptr());
+        }
+    }
+}
+
 /// Get a handle to the log file. This is only for use by logging macros!
 ///
 /// All the logging macros print to stderr or (on Android) logcat, but this
@@ -73,7 +92,7 @@ macro_rules! echo {
 
             #[cfg(target_os = "android")]
             {
-                sdl2::log::log(&formatted_str);
+                $crate::log::android_log(&formatted_str);
             }
             #[cfg(not(target_os = "android"))]
             eprintln!("{}", formatted_str);
@@ -88,7 +107,7 @@ macro_rules! echo {
         {
             #[cfg(target_os = "android")]
             {
-                sdl2::log::log("");
+                $crate::log::android_log("");
             }
             #[cfg(not(target_os = "android"))]
             eprintln!("");

@@ -17,13 +17,14 @@ use crate::frameworks::core_graphics::cg_color::CGColorHostObject;
 use crate::frameworks::core_graphics::{cg_bitmap_context, cg_image, CGFloat, CGRect};
 use crate::gles::gles11_raw as gles11; // constants only
 use crate::gles::gles11_raw::types::*;
-use crate::gles::present::{present_frame, FpsCounter};
+use crate::gles::present::{present_frame, present_virtual_cursor, FpsCounter};
 use crate::gles::GLES; // constants only
 use crate::image::Image;
 use crate::matrix::Matrix;
 use crate::mem::SafeWrite;
 use crate::objc::{id, msg, msg_class, nil, ObjC};
 use crate::Environment;
+use std::ffi::CStr;
 use std::time::{Duration, Instant};
 
 #[derive(Default)]
@@ -32,6 +33,9 @@ pub(super) struct State {
     recomposite_next: Option<Instant>,
     fps_counter: Option<FpsCounter>,
     misc_gl_objects: Option<MiscGlObjects>,
+    /// True if the internal GL context lacks GL_OES_framebuffer_object, so
+    /// composition must render directly to the window's default framebuffer.
+    render_direct_to_window: bool,
 }
 
 struct MiscGlObjects {
@@ -50,6 +54,23 @@ struct MiscGlObjects {
     rounded_tex_coord_buffer: GLuint,
     /// Index buffer for 9-patch (first 6 elements can be used for square).
     index_buffer: GLuint,
+}
+
+/// True if the active GLES1 driver exposes framebuffer objects.
+unsafe fn supports_framebuffer_objects(gles: &mut dyn GLES) -> bool {
+    let extensions = gles.GetString(gles11::EXTENSIONS);
+    if extensions.is_null() {
+        return false;
+    }
+    let Ok(extensions) = CStr::from_ptr(extensions as *const _).to_str() else {
+        return false;
+    };
+    extensions.split_ascii_whitespace().any(|name| {
+        matches!(
+            name,
+            "GL_OES_framebuffer_object" | "GL_EXT_framebuffer_object" | "GL_ARB_framebuffer_object"
+        )
+    })
 }
 
 unsafe fn load_matrix(gles: &mut dyn GLES, matrix: Matrix<4>) {
@@ -155,7 +176,19 @@ pub fn recomposite_if_necessary(env: &mut Environment, force: bool) -> Option<In
     // Set up GL objects needed for render-to-texture. We could draw directly
     // to the screen instead, but this way we can reuse the code for scaling and
     // rotating the screen and drawing the virtual cursor.
-    let texture = if let Some((texture, framebuffer)) = env
+    let mut direct_to_window = env
+        .framework_state
+        .core_animation
+        .composition
+        .render_direct_to_window;
+    let texture = if direct_to_window {
+        // Swapping the window can leave a stale GL error behind on drivers
+        // without framebuffer objects, so discard it before rendering.
+        unsafe {
+            let _ = gles.GetError();
+        }
+        0
+    } else if let Some((texture, framebuffer)) = env
         .framework_state
         .core_animation
         .composition
@@ -165,9 +198,18 @@ pub fn recomposite_if_necessary(env: &mut Environment, force: bool) -> Option<In
             gles.BindFramebufferOES(gles11::FRAMEBUFFER_OES, framebuffer);
         };
         texture
+    } else if !unsafe { supports_framebuffer_objects(gles.as_mut()) } {
+        // Don't call functions that the driver may not export.
+        env.framework_state
+            .core_animation
+            .composition
+            .render_direct_to_window = true;
+        direct_to_window = true;
+        0
     } else {
         let mut texture = 0;
         let mut framebuffer = 0;
+        let mut supported;
         unsafe {
             gles.GenTextures(1, &mut texture);
             gles.BindTexture(gles11::TEXTURE_2D, texture);
@@ -193,26 +235,48 @@ pub fn recomposite_if_necessary(env: &mut Environment, force: bool) -> Option<In
                 gles11::LINEAR as _,
             );
 
+            // Some GLES1 drivers, including Android's emulator GL stack,
+            // do not implement GL_OES_framebuffer_object. In that case we
+            // composite directly to the window's default framebuffer.
             gles.GenFramebuffersOES(1, &mut framebuffer);
-            gles.BindFramebufferOES(gles11::FRAMEBUFFER_OES, framebuffer);
-            gles.FramebufferTexture2DOES(
-                gles11::FRAMEBUFFER_OES,
-                gles11::COLOR_ATTACHMENT0_OES,
-                gles11::TEXTURE_2D,
-                texture,
-                0,
-            );
-            assert_eq!(gles.GetError(), 0);
-            assert_eq!(
-                gles.CheckFramebufferStatusOES(gles11::FRAMEBUFFER_OES),
-                gles11::FRAMEBUFFER_COMPLETE_OES
-            );
+            supported = gles.GetError() == 0 && framebuffer != 0;
+            if supported {
+                gles.BindFramebufferOES(gles11::FRAMEBUFFER_OES, framebuffer);
+                gles.FramebufferTexture2DOES(
+                    gles11::FRAMEBUFFER_OES,
+                    gles11::COLOR_ATTACHMENT0_OES,
+                    gles11::TEXTURE_2D,
+                    texture,
+                    0,
+                );
+                supported = gles.GetError() == 0
+                    && gles.CheckFramebufferStatusOES(gles11::FRAMEBUFFER_OES)
+                        == gles11::FRAMEBUFFER_COMPLETE_OES;
+            }
+            if !supported {
+                let _ = gles.GetError();
+                if framebuffer != 0 {
+                    gles.DeleteFramebuffersOES(1, &framebuffer);
+                }
+                gles.DeleteTextures(1, &texture);
+                // Unsupported entry points leave GL_INVALID_OPERATION behind.
+                let _ = gles.GetError();
+                env.framework_state
+                    .core_animation
+                    .composition
+                    .render_direct_to_window = true;
+            }
         }
-        env.framework_state
-            .core_animation
-            .composition
-            .texture_framebuffer = Some((texture, framebuffer));
-        texture
+        if supported {
+            env.framework_state
+                .core_animation
+                .composition
+                .texture_framebuffer = Some((texture, framebuffer));
+            texture
+        } else {
+            direct_to_window = true;
+            0
+        }
     };
 
     // Set up various other GL objects that will be reused on every frame.
@@ -297,9 +361,23 @@ pub fn recomposite_if_necessary(env: &mut Environment, force: bool) -> Option<In
 
     // Clear the framebuffer and set up state to prepare for rendering
     unsafe {
-        gles.Viewport(0, 0, fb_width as _, fb_height as _);
-        gles.ClearColor(0.0, 0.0, 0.0, 1.0);
-        gles.Clear(gles11::COLOR_BUFFER_BIT);
+        let (viewport_x, viewport_y, viewport_width, viewport_height) = present_frame_args.0;
+        if direct_to_window {
+            gles.Viewport(
+                viewport_x as _,
+                viewport_y as _,
+                viewport_width as _,
+                viewport_height as _,
+            );
+            gles.ClearColor(0.0, 0.0, 0.0, 1.0);
+            gles.Clear(
+                gles11::COLOR_BUFFER_BIT | gles11::DEPTH_BUFFER_BIT | gles11::STENCIL_BUFFER_BIT,
+            );
+        } else {
+            gles.Viewport(0, 0, fb_width as _, fb_height as _);
+            gles.ClearColor(0.0, 0.0, 0.0, 1.0);
+            gles.Clear(gles11::COLOR_BUFFER_BIT);
+        }
         gles.Color4f(1.0, 1.0, 1.0, 1.0);
 
         gles.MatrixMode(gles11::PROJECTION);
@@ -308,14 +386,21 @@ pub fn recomposite_if_necessary(env: &mut Environment, force: bool) -> Option<In
         // Y axis (OpenGL's points up, Core Animation's points down).
         // Using the projection matrix for this is more convenient than adding
         // an extra multiply to composite_layer_recursive.
-        load_matrix(
-            gles.as_mut(),
-            Matrix::from(&Matrix::scale_2d(
-                2.0 / screen_bounds.size.width,
-                -2.0 / screen_bounds.size.height,
-            ))
-            .multiply(&Matrix::translate_3d(-1.0, 1.0, 0.0)),
-        );
+        let projection = Matrix::from(&Matrix::scale_2d(
+            2.0 / screen_bounds.size.width,
+            -2.0 / screen_bounds.size.height,
+        ))
+        .multiply(&Matrix::translate_3d(-1.0, 1.0, 0.0));
+        let projection = if direct_to_window {
+            // present_frame() rotates the composited texture using the
+            // rotation matrix. Drawing directly to the window needs the
+            // equivalent inverse rotation in NDC space instead.
+            let rotation_inverse = present_frame_args.1.inverse().unwrap();
+            Matrix::<4>::from(&rotation_inverse).multiply(&projection)
+        } else {
+            projection
+        };
+        load_matrix(gles.as_mut(), projection);
         gles.MatrixMode(gles11::MODELVIEW);
         gles.LoadIdentity();
 
@@ -343,31 +428,56 @@ pub fn recomposite_if_necessary(env: &mut Environment, force: bool) -> Option<In
     let window = env.window.as_mut().unwrap();
     let mut gles = window.make_internal_gl_ctx_current();
 
-    // Clean up some GL state
-    unsafe {
-        gles.Viewport(0, 0, fb_width as _, fb_height as _);
-        gles.Color4f(1.0, 1.0, 1.0, 1.0);
-        gles.Disable(gles11::BLEND);
-        gles.MatrixMode(gles11::PROJECTION);
-        gles.LoadIdentity();
-        gles.MatrixMode(gles11::MODELVIEW);
-        gles.LoadIdentity();
-        gles.BindBuffer(gles11::ARRAY_BUFFER, 0);
-        gles.BindBuffer(gles11::ELEMENT_ARRAY_BUFFER, 0);
-        assert_eq!(gles.GetError(), 0);
-    }
+    if direct_to_window {
+        // The composition is already in the window's default framebuffer,
+        // so only draw the virtual cursor on top.
+        unsafe {
+            let (viewport_x, viewport_y, viewport_width, viewport_height) = present_frame_args.0;
+            gles.Viewport(
+                viewport_x as _,
+                viewport_y as _,
+                viewport_width as _,
+                viewport_height as _,
+            );
+            gles.Color4f(1.0, 1.0, 1.0, 1.0);
+            gles.Disable(gles11::BLEND);
+            gles.MatrixMode(gles11::PROJECTION);
+            gles.LoadIdentity();
+            gles.MatrixMode(gles11::MODELVIEW);
+            gles.LoadIdentity();
+            gles.BindBuffer(gles11::ARRAY_BUFFER, 0);
+            gles.BindBuffer(gles11::ELEMENT_ARRAY_BUFFER, 0);
+            assert_eq!(gles.GetError(), 0);
+            present_virtual_cursor(gles.as_mut(), present_frame_args.0, present_frame_args.2);
+        }
+    } else {
+        // Clean up some GL state
+        unsafe {
+            gles.Viewport(0, 0, fb_width as _, fb_height as _);
+            gles.Color4f(1.0, 1.0, 1.0, 1.0);
+            gles.Disable(gles11::BLEND);
+            gles.MatrixMode(gles11::PROJECTION);
+            gles.LoadIdentity();
+            gles.MatrixMode(gles11::MODELVIEW);
+            gles.LoadIdentity();
+            gles.BindBuffer(gles11::ARRAY_BUFFER, 0);
+            gles.BindBuffer(gles11::ELEMENT_ARRAY_BUFFER, 0);
+            assert_eq!(gles.GetError(), 0);
+        }
 
-    // Present our rendered frame (bound to TEXTURE_2D). This copies it to the
-    // default framebuffer (0) so we need to unbind our internal framebuffer.
-    unsafe {
-        gles.BindTexture(gles11::TEXTURE_2D, texture);
-        gles.BindFramebufferOES(gles11::FRAMEBUFFER_OES, 0);
-        present_frame(
-            gles.as_mut(),
-            present_frame_args.0,
-            present_frame_args.1,
-            present_frame_args.2,
-        );
+        // Present our rendered frame (bound to TEXTURE_2D). This copies it to
+        // the default framebuffer (0) so we need to unbind our internal
+        // framebuffer.
+        unsafe {
+            gles.BindTexture(gles11::TEXTURE_2D, texture);
+            gles.BindFramebufferOES(gles11::FRAMEBUFFER_OES, 0);
+            present_frame(
+                gles.as_mut(),
+                present_frame_args.0,
+                present_frame_args.1,
+                present_frame_args.2,
+            );
+        }
     }
     std::mem::drop(gles);
     window.swap_window();
