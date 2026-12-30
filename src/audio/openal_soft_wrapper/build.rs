@@ -42,6 +42,21 @@ fn main() {
 
         build.define("LIBTYPE", "STATIC");
 
+        if os.eq_ignore_ascii_case("windows") {
+            // Rust always links the release MSVC runtime, even in debug builds.
+            // OpenAL Soft's Debug config would otherwise use the debug CRT and
+            // fail to link (unresolved _CrtDbgReport symbols).
+            build.profile("Release");
+        }
+        if os.eq_ignore_ascii_case("android") {
+            // The Android NDK r25c libc++ has no <format> header. Define a
+            // fake macOS deployment target below 13.3 so common/alformat.hpp
+            // uses OpenAL Soft's bundled fmt instead of std::format. The value
+            // must stay at 11.0 or above to keep common/atomic.h on modern
+            // std::atomic::wait instead of its pre-macOS 11 workaround.
+            build.cxxflag("-DMAC_OS_X_VERSION_MIN_REQUIRED=120000");
+        }
+
         // Don't build extras, we don't need them and they can encounter issues
         // when cross-compiling.
         build.define("ALSOFT_UTILS", "OFF");

@@ -714,7 +714,7 @@ impl<'a> GLES2Active<'a> {
                 pixels.as_mut_ptr() as *mut _,
             );
         }
-        for px in pixels.as_mut_slice().as_chunks_mut::<4>().0 {
+        for px in pixels.as_chunks_mut::<4>().0 {
             px.swap(0, 2);
         }
         unsafe { gl30::BindFramebuffer(gl30::FRAMEBUFFER, old_draw as GLuint) };
@@ -1149,8 +1149,8 @@ impl<'a> GLES2Active<'a> {
     /// Bitmask of enabled vertex attributes that use client-side arrays.
     unsafe fn client_attrib_mask(&self) -> u32 {
         let mut mask = 0;
-        for i in 0..MAX_VERTEX_ATTRIBS {
-            if self.client_arrays.attribs[i].is_none() {
+        for (i, attrib) in self.client_arrays.attribs.iter().enumerate() {
+            if attrib.is_none() {
                 continue;
             }
             let mut enabled: GLint = 0;
@@ -1321,13 +1321,17 @@ impl<'a> GLES2Active<'a> {
         let max_index = match type_ {
             gl21::UNSIGNED_BYTE => index_bytes.iter().map(|&b| b as usize).max().unwrap_or(0),
             gl21::UNSIGNED_SHORT => index_bytes
-                .chunks_exact(2)
-                .map(|c| u16::from_ne_bytes([c[0], c[1]]) as usize)
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|c| u16::from_ne_bytes(*c) as usize)
                 .max()
                 .unwrap_or(0),
             gl21::UNSIGNED_INT => index_bytes
-                .chunks_exact(4)
-                .map(|c| u32::from_ne_bytes([c[0], c[1], c[2], c[3]]) as usize)
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|c| u32::from_ne_bytes(*c) as usize)
                 .max()
                 .unwrap_or(0),
             _ => 0,
