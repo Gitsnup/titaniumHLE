@@ -200,6 +200,10 @@ pub fn recomposite_if_necessary(env: &mut Environment, force: bool) -> Option<In
         texture
     } else if !unsafe { supports_framebuffer_objects(gles.as_mut()) } {
         // Don't call functions that the driver may not export.
+        unsafe {
+            // Discard a stale GL error left by an earlier window swap.
+            let _ = gles.GetError();
+        }
         env.framework_state
             .core_animation
             .composition
@@ -396,7 +400,7 @@ pub fn recomposite_if_necessary(env: &mut Environment, force: bool) -> Option<In
             // rotation matrix. Drawing directly to the window needs the
             // equivalent inverse rotation in NDC space instead.
             let rotation_inverse = present_frame_args.1.inverse().unwrap();
-            Matrix::<4>::from(&rotation_inverse).multiply(&projection)
+            projection.multiply(&Matrix::<4>::from(&rotation_inverse))
         } else {
             projection
         };

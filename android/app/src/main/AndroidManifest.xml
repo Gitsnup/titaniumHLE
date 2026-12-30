@@ -67,6 +67,12 @@
         <meta-data android:name="SDL_ENV.SDL_ACCELEROMETER_AS_JOYSTICK" android:value="0"/>
          -->
 
+        <!-- SDL calls back into Java on every SDL_getenv() while the manifest
+             has no <meta-data> entries. That grows the stack until Android
+             aborts with StackOverflowError on touchHLE's coroutine stacks, so
+             provide one SDL hint to make SDL cache the environment. -->
+        <meta-data android:name="SDL_ENV.SDL_ANDROID_BLOCK_ON_PAUSE" android:value="0" />
+
         <activity
             android:name="org.titaniumhle.android.MainActivity"
             android:alwaysRetainTaskState="true"
