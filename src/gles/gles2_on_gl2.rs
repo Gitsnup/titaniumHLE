@@ -53,9 +53,9 @@ use super::gles_generic::GLESContext;
 use super::GLES;
 use crate::gles::gl21compat_raw::types::{GLenum, GLint, GLsizei, GLuint};
 use crate::gles::gles11_raw as gles11; // constants only
-use crate::gles::gles11_raw::types::GLvoid;
+use crate::gles::gles11_raw::types::{GLboolean, GLvoid};
 use crate::gles::util::PalettedTextureFormat;
-use crate::mem::GuestUSize;
+use crate::mem::{ConstPtr, GuestUSize, Mem};
 use crate::window::{GLContext, GLVersion, Window};
 use touchHLE_gl_bindings::gl21compat as gl21;
 use touchHLE_gl_bindings::gl30;
@@ -420,6 +420,9 @@ pub struct GLES2OnGL2Context {
     /// Default vertex array object for core profile. Zero until the context
     /// first becomes current.
     default_vao: GLuint,
+    /// Guest client-side vertex/index array state and streaming buffers
+    /// (core profile only).
+    client_arrays: ClientArrayState,
 }
 
 impl GLES2OnGL2Context {
@@ -471,6 +474,7 @@ impl GLES2OnGL2Context {
             default_framebuffer: Gles2DefaultFramebuffer::default(),
             core_profile,
             default_vao: 0,
+            client_arrays: ClientArrayState::default(),
         })
     }
 
@@ -513,6 +517,7 @@ impl GLES2OnGL2Context {
         GLES2Active {
             default_framebuffer: &mut self.default_framebuffer,
             core_profile: self.core_profile,
+            client_arrays: &mut self.client_arrays,
         }
     }
 
@@ -587,6 +592,7 @@ impl GLESContext for GLES2OnGL2Context {
 pub struct GLES2Active<'a> {
     pub(crate) default_framebuffer: &'a mut Gles2DefaultFramebuffer,
     pub(crate) core_profile: bool,
+    client_arrays: &'a mut ClientArrayState,
 }
 
 impl<'a> GLES2Active<'a> {
@@ -1011,6 +1017,346 @@ impl<'a> GLES2Active<'a> {
             "Warning: GLES2 CompressedTexImage2D with unsupported internal format {:#x}; ignoring it",
             internalformat
         );
+    }
+}
+
+/// Maximum number of vertex attributes (the ES 2.0 minimum; desktop GL 3.3
+/// Core guarantees at least 16).
+const MAX_VERTEX_ATTRIBS: usize = 16;
+
+/// Size in bytes of one component of a `glVertexAttribPointer` type, or
+/// `None` if the type is not a valid vertex attribute type.
+fn attrib_component_size(type_: GLenum) -> Option<usize> {
+    match type_ {
+        gl21::BYTE | gl21::UNSIGNED_BYTE => Some(1),
+        gl21::SHORT | gl21::UNSIGNED_SHORT => Some(2),
+        gl21::FLOAT => Some(4),
+        // GL_FIXED: not part of ES 2.0, but accepted by desktop GL.
+        0x140c => Some(4),
+        _ => None,
+    }
+}
+
+/// Size in bytes of one index for `glDrawElements`.
+fn index_component_size(type_: GLenum) -> Option<usize> {
+    match type_ {
+        gl21::UNSIGNED_BYTE => Some(1),
+        gl21::UNSIGNED_SHORT => Some(2),
+        gl21::UNSIGNED_INT => Some(4),
+        _ => None,
+    }
+}
+
+/// The guest's state for one vertex attribute array that points into guest
+/// memory (a "client-side" array, with no buffer object bound).
+#[derive(Clone, Copy)]
+struct ClientAttrib {
+    size: GLint,
+    type_: GLenum,
+    normalized: GLboolean,
+    stride: GLsizei,
+    /// Guest virtual address of the first vertex.
+    guest_addr: GuestUSize,
+}
+
+impl ClientAttrib {
+    fn element_size(&self) -> usize {
+        attrib_component_size(self.type_).unwrap() * self.size as usize
+    }
+    fn effective_stride(&self) -> usize {
+        if self.stride == 0 {
+            self.element_size()
+        } else {
+            self.stride as usize
+        }
+    }
+    /// Guest address and length in bytes of the data for vertices
+    /// `0..vertex_count`. Returns `None` on arithmetic overflow.
+    fn byte_range(&self, vertex_count: usize) -> Option<(GuestUSize, usize)> {
+        let len = (vertex_count - 1)
+            .checked_mul(self.effective_stride())?
+            .checked_add(self.element_size())?;
+        Some((self.guest_addr, len))
+    }
+}
+
+/// Per-context state for emulating client-side vertex and index arrays on
+/// GL 3.3 Core, where `glVertexAttribPointer` and `glDrawElements` require
+/// buffer objects. The guest's client arrays are copied into streaming
+/// buffers at draw time.
+#[derive(Default)]
+struct ClientArrayState {
+    attribs: [Option<ClientAttrib>; MAX_VERTEX_ATTRIBS],
+    stream_vbo: GLuint,
+    stream_ebo: GLuint,
+}
+
+impl<'a> GLES2Active<'a> {
+    /// Handle a guest `glVertexAttribPointer` call on core profile.
+    ///
+    /// With a buffer object bound, the pointer is an offset and passes
+    /// straight through. With no buffer object bound, the pointer refers to
+    /// guest memory; core profile rejects that, so remember the state and
+    /// copy the data into a streaming buffer at draw time instead.
+    pub unsafe fn core_vertex_attrib_pointer(
+        &mut self,
+        index: GLuint,
+        size: GLint,
+        type_: GLenum,
+        normalized: GLboolean,
+        stride: GLsizei,
+        pointer: GuestUSize,
+    ) {
+        let idx = index as usize;
+        if idx >= MAX_VERTEX_ATTRIBS {
+            // Out-of-range attribute index: a real ES 2.0 implementation
+            // records GL_INVALID_VALUE and ignores the call.
+            return;
+        }
+        let mut buffer_binding: GLint = 0;
+        gl21::GetIntegerv(gl21::ARRAY_BUFFER_BINDING, &mut buffer_binding);
+        if buffer_binding != 0 {
+            self.client_arrays.attribs[idx] = None;
+            gl21::VertexAttribPointer(
+                index,
+                size,
+                type_,
+                normalized,
+                stride,
+                pointer as usize as *const GLvoid,
+            );
+            return;
+        }
+        let Some(component_size) = attrib_component_size(type_) else {
+            return;
+        };
+        if !(1..=4).contains(&size) || stride < 0 {
+            return;
+        }
+        let element_size = component_size * size as usize;
+        if stride != 0 && (stride as usize) < element_size {
+            return;
+        }
+        self.client_arrays.attribs[idx] = Some(ClientAttrib {
+            size,
+            type_,
+            normalized,
+            stride,
+            guest_addr: pointer,
+        });
+    }
+
+    /// Bitmask of enabled vertex attributes that use client-side arrays.
+    unsafe fn client_attrib_mask(&self) -> u32 {
+        let mut mask = 0;
+        for i in 0..MAX_VERTEX_ATTRIBS {
+            if self.client_arrays.attribs[i].is_none() {
+                continue;
+            }
+            let mut enabled: GLint = 0;
+            gl21::GetVertexAttribiv(
+                i as GLuint,
+                gl21::VERTEX_ATTRIB_ARRAY_ENABLED,
+                &mut enabled,
+            );
+            if enabled != 0 {
+                mask |= 1 << i;
+            }
+        }
+        mask
+    }
+
+    /// Get (or lazily create) the streaming buffer object for client-side
+    /// vertex or index arrays.
+    unsafe fn stream_buffer(&mut self, vertex: bool) -> GLuint {
+        let slot = if vertex {
+            &mut self.client_arrays.stream_vbo
+        } else {
+            &mut self.client_arrays.stream_ebo
+        };
+        if *slot == 0 {
+            gl21::GenBuffers(1, slot);
+        }
+        *slot
+    }
+
+    /// Copy the client-side vertex arrays in `mask` (vertices
+    /// `0..vertex_count`) into the streaming vertex buffer and point the
+    /// host attributes at it. Restores the ARRAY_BUFFER binding.
+    unsafe fn upload_client_attribs(
+        &mut self,
+        mem: &Mem,
+        mask: u32,
+        vertex_count: usize,
+    ) -> bool {
+        let stream_vbo = self.stream_buffer(true);
+        if stream_vbo == 0 {
+            return false;
+        }
+        let mut old_array_buffer: GLint = 0;
+        gl21::GetIntegerv(gl21::ARRAY_BUFFER_BINDING, &mut old_array_buffer);
+        // Assemble all arrays into one tightly packed upload, each starting
+        // at a 4-byte aligned offset.
+        let mut data: Vec<u8> = Vec::new();
+        let mut offsets = [0usize; MAX_VERTEX_ATTRIBS];
+        for i in 0..MAX_VERTEX_ATTRIBS {
+            if mask & (1 << i) == 0 {
+                continue;
+            }
+            let Some(attrib) = self.client_arrays.attribs[i] else {
+                continue;
+            };
+            let Some((guest_addr, len)) = attrib.byte_range(vertex_count) else {
+                return false;
+            };
+            let bytes = mem.bytes_at(ConstPtr::<u8>::from_bits(guest_addr), len as GuestUSize);
+            while data.len() % 4 != 0 {
+                data.push(0);
+            }
+            offsets[i] = data.len();
+            data.extend_from_slice(bytes);
+        }
+        gl21::BindBuffer(gl21::ARRAY_BUFFER, stream_vbo);
+        gl21::BufferData(
+            gl21::ARRAY_BUFFER,
+            data.len() as isize,
+            data.as_ptr() as *const GLvoid,
+            gl21::STREAM_DRAW,
+        );
+        for i in 0..MAX_VERTEX_ATTRIBS {
+            if mask & (1 << i) == 0 {
+                continue;
+            }
+            let Some(attrib) = self.client_arrays.attribs[i] else {
+                continue;
+            };
+            gl21::VertexAttribPointer(
+                i as GLuint,
+                attrib.size,
+                attrib.type_,
+                attrib.normalized,
+                attrib.stride,
+                offsets[i] as *const GLvoid,
+            );
+        }
+        gl21::BindBuffer(gl21::ARRAY_BUFFER, old_array_buffer as GLuint);
+        true
+    }
+
+    /// Handle a guest `glDrawArrays` call on core profile, bridging
+    /// client-side vertex arrays through the streaming vertex buffer.
+    pub unsafe fn core_draw_arrays(
+        &mut self,
+        mem: &Mem,
+        mode: GLenum,
+        first: GLint,
+        count: GLsizei,
+    ) {
+        let mask = self.client_attrib_mask();
+        if mask == 0 || first < 0 || count <= 0 {
+            gl21::DrawArrays(mode, first, count);
+            return;
+        }
+        let Some(vertex_count) = (first as usize).checked_add(count as usize) else {
+            return;
+        };
+        if !self.upload_client_attribs(mem, mask, vertex_count) {
+            return;
+        }
+        gl21::DrawArrays(mode, first, count);
+    }
+
+    /// Handle a guest `glDrawElements` call on core profile, bridging
+    /// client-side vertex arrays and client-side index arrays through
+    /// streaming buffers.
+    pub unsafe fn core_draw_elements(
+        &mut self,
+        mem: &Mem,
+        mode: GLenum,
+        count: GLsizei,
+        type_: GLenum,
+        indices: GuestUSize,
+    ) {
+        let pointer = indices as usize as *const GLvoid;
+        let mask = self.client_attrib_mask();
+        let mut element_buffer: GLint = 0;
+        gl21::GetIntegerv(gl21::ELEMENT_ARRAY_BUFFER_BINDING, &mut element_buffer);
+        if mask == 0 && element_buffer != 0 {
+            // All arrays and the index array are in buffer objects already.
+            gl21::DrawElements(mode, count, type_, pointer);
+            return;
+        }
+        let Some(index_size) = index_component_size(type_) else {
+            gl21::DrawElements(mode, count, type_, pointer);
+            return;
+        };
+        if count <= 0 {
+            gl21::DrawElements(mode, count, type_, pointer);
+            return;
+        }
+        let Some(index_bytes_len) = (count as usize).checked_mul(index_size) else {
+            return;
+        };
+
+        // Get the index data, either from guest memory or from the buffer
+        // object the guest bound.
+        let index_bytes: Vec<u8> = if element_buffer == 0 {
+            mem.bytes_at(
+                ConstPtr::<u8>::from_bits(indices),
+                index_bytes_len as GuestUSize,
+            )
+            .to_vec()
+        } else {
+            let mut bytes = vec![0u8; index_bytes_len];
+            gl21::GetBufferSubData(
+                gl21::ELEMENT_ARRAY_BUFFER,
+                indices as isize,
+                index_bytes_len as isize,
+                bytes.as_mut_ptr() as *mut GLvoid,
+            );
+            bytes
+        };
+        // The attribute upload must cover every vertex the indices can
+        // address, i.e. vertices 0..=max_index.
+        let max_index = match type_ {
+            gl21::UNSIGNED_BYTE => index_bytes.iter().map(|&b| b as usize).max().unwrap_or(0),
+            gl21::UNSIGNED_SHORT => index_bytes
+                .chunks_exact(2)
+                .map(|c| u16::from_ne_bytes([c[0], c[1]]) as usize)
+                .max()
+                .unwrap_or(0),
+            gl21::UNSIGNED_INT => index_bytes
+                .chunks_exact(4)
+                .map(|c| u32::from_ne_bytes([c[0], c[1], c[2], c[3]]) as usize)
+                .max()
+                .unwrap_or(0),
+            _ => 0,
+        };
+        let Some(vertex_count) = max_index.checked_add(1) else {
+            return;
+        };
+        if mask != 0 && !self.upload_client_attribs(mem, mask, vertex_count) {
+            return;
+        }
+        if element_buffer == 0 {
+            // Client-side index array: upload it to the streaming element
+            // buffer and draw from there.
+            let stream_ebo = self.stream_buffer(false);
+            if stream_ebo == 0 {
+                return;
+            }
+            gl21::BindBuffer(gl21::ELEMENT_ARRAY_BUFFER, stream_ebo);
+            gl21::BufferData(
+                gl21::ELEMENT_ARRAY_BUFFER,
+                index_bytes_len as isize,
+                index_bytes.as_ptr() as *const GLvoid,
+                gl21::STREAM_DRAW,
+            );
+            gl21::DrawElements(mode, count, type_, std::ptr::null());
+            gl21::BindBuffer(gl21::ELEMENT_ARRAY_BUFFER, 0);
+        } else {
+            gl21::DrawElements(mode, count, type_, pointer);
+        }
     }
 }
 

@@ -1214,10 +1214,27 @@ fn glVertexAttribPointer(
     stride: GLsizei,
     pointer: ConstVoidPtr,
 ) {
+    if index == GLuint::MAX {
+        // Apps sometimes pass -1 for unused attributes. A real driver
+        // records GL_INVALID_VALUE and ignores the call; do the same as
+        // glEnableVertexAttribArray/glDisableVertexAttribArray here.
+        return;
+    }
     with_gles2_and_mem(env, |gles, mem| unsafe {
-        let pointer =
-            translate_pointer_or_offset_to_host(gles, mem, pointer, gles11::ARRAY_BUFFER_BINDING);
-        gl21::VertexAttribPointer(index, size, type_, normalized, stride, pointer.cast());
+        if gles.is_core_profile() {
+            gles.core_vertex_attrib_pointer(
+                index,
+                size,
+                type_,
+                normalized,
+                stride,
+                pointer.to_bits(),
+            );
+        } else {
+            let pointer =
+                translate_pointer_or_offset_to_host(gles, mem, pointer, gles11::ARRAY_BUFFER_BINDING);
+            gl21::VertexAttribPointer(index, size, type_, normalized, stride, pointer.cast());
+        }
     });
 }
 fn glVertexAttrib1f(env: &mut Environment, index: GLuint, x: GLfloat) {
@@ -1266,8 +1283,12 @@ fn glGetVertexAttribiv(env: &mut Environment, index: GLuint, pname: GLenum, para
 // Drawing
 
 fn glDrawArrays(env: &mut Environment, mode: GLenum, first: GLint, count: GLsizei) {
-    with_gles2_and_mem(env, |_gles, _mem| unsafe {
-        gl21::DrawArrays(mode, first, count);
+    with_gles2_and_mem(env, |gles, mem| unsafe {
+        if gles.is_core_profile() {
+            gles.core_draw_arrays(mem, mode, first, count);
+        } else {
+            gl21::DrawArrays(mode, first, count);
+        }
     });
 }
 fn glDrawElements(
@@ -1278,13 +1299,17 @@ fn glDrawElements(
     indices: ConstVoidPtr,
 ) {
     with_gles2_and_mem(env, |gles, mem| unsafe {
-        let indices = translate_pointer_or_offset_to_host(
-            gles,
-            mem,
-            indices,
-            gles11::ELEMENT_ARRAY_BUFFER_BINDING,
-        );
-        gl21::DrawElements(mode, count, type_, indices);
+        if gles.is_core_profile() {
+            gles.core_draw_elements(mem, mode, count, type_, indices.to_bits());
+        } else {
+            let indices = translate_pointer_or_offset_to_host(
+                gles,
+                mem,
+                indices,
+                gles11::ELEMENT_ARRAY_BUFFER_BINDING,
+            );
+            gl21::DrawElements(mode, count, type_, indices);
+        }
     });
 }
 
