@@ -254,42 +254,9 @@ pub const CLASSES: ClassExports = objc_classes! {
 }
 
 - (CGRect)bounds {
-    let bounds = env.objc.borrow::<CALayerHostObject>(this).bounds;
-    // Some games size their GL view oddly (Smash Hit produces a 2:7 aspect
-    // view), so make CAEAGLLayer bounds follow the guest screen instead of
-    // the (broken) view frame.
-    if env
-        .objc
-        .get_class("CAEAGLLayer", false, &env.mem)
-        .is_some_and(|cls| msg![env; this isKindOfClass:cls])
-    {
-        let (width, height) = env.window().device_family().portrait_size();
-        return CGRect {
-            origin: CGPoint { x: 0.0, y: 0.0 },
-            size: CGSize { width: width as f32, height: height as f32 },
-        };
-    }
-    bounds
+    env.objc.borrow::<CALayerHostObject>(this).bounds
 }
-- (())setBounds:(CGRect)new_bounds {
-    let mut bounds = new_bounds;
-    if env
-        .objc
-        .get_class("CAEAGLLayer", false, &env.mem)
-        .is_some_and(|ca_eagl_layer_class| {
-            crate::objc::ObjC::read_isa(this, &env.mem) == ca_eagl_layer_class
-        })
-    {
-        // This layer is an EAGL backing store. Force its bounds to the guest
-        // screen size: some games compute bizarre view sizes, which would
-        // otherwise produce weirdly-shaped GL surfaces and break the
-        // fullscreen fast path.
-        let screen: id = msg_class![env; UIScreen mainScreen];
-        let screen_bounds: CGRect = msg![env; screen bounds];
-        if bounds != screen_bounds {
-            bounds = screen_bounds;
-        }
-    }
+- (())setBounds:(CGRect)bounds {
     let host_object = env.objc.borrow_mut::<CALayerHostObject>(this);
     let old_bounds = std::mem::replace(&mut host_object.bounds, bounds);
     if is_implicit_animation_enabled(env, this) && old_bounds != bounds {

@@ -81,11 +81,55 @@ const UIViewAutoresizingFlexibleTopMargin: NSUInteger = 1 << 3;
 const UIViewAutoresizingFlexibleHeight: NSUInteger = 1 << 4;
 const UIViewAutoresizingFlexibleBottomMargin: NSUInteger = 1 << 5;
 
+/// Resize one axis of a subview frame when its superview's size changes,
+/// following the Core Animation autoresizing rules: fixed margins stay fixed,
+/// and the flexible parts are scaled proportionally to their current sizes.
+fn resize_autoresizing_axis(
+    pos: &mut CGFloat,
+    size: &mut CGFloat,
+    old_parent: CGFloat,
+    new_parent: CGFloat,
+    flex_before: bool,
+    flex_size: bool,
+    flex_after: bool,
+) {
+    let flex_parts = flex_before as u8 + flex_size as u8 + flex_after as u8;
+    if flex_parts == 0 {
+        return;
+    }
+    let old_after = old_parent - (*pos + *size);
+    let fixed = (if flex_before { 0.0 } else { *pos })
+        + (if flex_size { 0.0 } else { *size })
+        + (if flex_after { 0.0 } else { old_after });
+    let old_flex_total = old_parent - fixed;
+    let new_flex_total = new_parent - fixed;
+    if old_flex_total > f32::EPSILON {
+        let scale = new_flex_total / old_flex_total;
+        if flex_before {
+            *pos *= scale;
+        }
+        if flex_size {
+            *size *= scale;
+        }
+    } else {
+        // All flexible parts currently have zero size; share the size change
+        // equally between them.
+        let share = (new_parent - old_parent) / flex_parts as f32;
+        if flex_before {
+            *pos += share;
+        }
+        if flex_size {
+            *size += share;
+        }
+    }
+    if *size < 0.0 {
+        *size = 0.0;
+    }
+}
+
 /// After a view's size changed from `old_size` to `new_size`, update the
 /// frames of its subviews according to each subview's `autoresizingMask`
 /// (if this view has `autoresizesSubviews` enabled, which is the default).
-/// Each flexible dimension (width/height) and each flexible margin absorbs an
-/// equal share of the size change along its axis, matching UIKit.
 fn apply_autoresizing_masks(env: &mut Environment, this: id, old_size: CGSize, new_size: CGSize) {
     if old_size == new_size {
         return;
@@ -101,8 +145,6 @@ fn apply_autoresizing_masks(env: &mut Environment, this: id, old_size: CGSize, n
     if subviews.is_empty() {
         return;
     }
-    let delta_w = new_size.width - old_size.width;
-    let delta_h = new_size.height - old_size.height;
     for &subview in &subviews {
         let mask = env
             .objc
@@ -117,25 +159,24 @@ fn apply_autoresizing_masks(env: &mut Environment, this: id, old_size: CGSize, n
         let mut width = frame.size.width;
         let mut height = frame.size.height;
 
-        let flexible_left = (mask & UIViewAutoresizingFlexibleLeftMargin) != 0;
-        let flexible_width = (mask & UIViewAutoresizingFlexibleWidth) != 0;
-        let flexible_right = (mask & UIViewAutoresizingFlexibleRightMargin) != 0;
-        let parts_w =
-            (flexible_left as u8 + flexible_width as u8 + flexible_right as u8) as CGFloat;
-        if parts_w > 0.0 {
-            x += delta_w * (flexible_left as u8 as CGFloat) / parts_w;
-            width += delta_w * (flexible_width as u8 as CGFloat) / parts_w;
-        }
-
-        let flexible_top = (mask & UIViewAutoresizingFlexibleTopMargin) != 0;
-        let flexible_height = (mask & UIViewAutoresizingFlexibleHeight) != 0;
-        let flexible_bottom = (mask & UIViewAutoresizingFlexibleBottomMargin) != 0;
-        let parts_h =
-            (flexible_top as u8 + flexible_height as u8 + flexible_bottom as u8) as CGFloat;
-        if parts_h > 0.0 {
-            y += delta_h * (flexible_top as u8 as CGFloat) / parts_h;
-            height += delta_h * (flexible_height as u8 as CGFloat) / parts_h;
-        }
+        resize_autoresizing_axis(
+            &mut x,
+            &mut width,
+            old_size.width,
+            new_size.width,
+            (mask & UIViewAutoresizingFlexibleLeftMargin) != 0,
+            (mask & UIViewAutoresizingFlexibleWidth) != 0,
+            (mask & UIViewAutoresizingFlexibleRightMargin) != 0,
+        );
+        resize_autoresizing_axis(
+            &mut y,
+            &mut height,
+            old_size.height,
+            new_size.height,
+            (mask & UIViewAutoresizingFlexibleTopMargin) != 0,
+            (mask & UIViewAutoresizingFlexibleHeight) != 0,
+            (mask & UIViewAutoresizingFlexibleBottomMargin) != 0,
+        );
 
         () = msg![env; subview setFrame:(CGRect {
             origin: CGPoint { x, y },
@@ -965,24 +1006,15 @@ pub const CLASSES: ClassExports = objc_classes! {
     let layer = env.objc.borrow::<UIViewHostObject>(this).layer;
     msg![env; layer frame]
 }
-- (())setFrame:(CGRect)new_frame {
-    let mut frame = new_frame;
-    let layer0 = env.objc.borrow::<UIViewHostObject>(this).layer;
-    let is_eagl = env
-        .objc
-        .get_class("CAEAGLLayer", false, &env.mem)
-        .is_some_and(|cls| crate::objc::ObjC::read_isa(layer0, &env.mem) == cls);
-    if is_eagl {
-        // Some games compute bizarre view sizes for their GL view ( Smash Hit
-        // produces a 2:7 aspect view), which breaks the projection/layout and
-        // the fullscreen fast path. Snap GL views to the screen bounds.
-        let screen: id = msg_class![env; UIScreen mainScreen];
-        frame = msg![env; screen bounds];
-    }
+- (())setFrame:(CGRect)frame {
     let layer = env.objc.borrow::<UIViewHostObject>(this).layer;
-    let old_frame: CGRect = msg![env; layer frame];
+    let old_bounds: CGRect = msg![env; layer bounds];
     () = msg![env; layer setFrame:frame];
-    apply_autoresizing_masks(env, this, old_frame.size, frame.size);
+    // Autoresizing is driven by the change in the view's own (bounds) size,
+    // not by the size of its frame in the superview (which differs when the
+    // view or its superview is rotated by a transform).
+    let new_bounds: CGRect = msg![env; layer bounds];
+    apply_autoresizing_masks(env, this, old_bounds.size, new_bounds.size);
 }
 - (CGAffineTransform)transform {
     let layer = env.objc.borrow::<UIViewHostObject>(this).layer;
