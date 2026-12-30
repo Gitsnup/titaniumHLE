@@ -29,8 +29,18 @@ jobs:
           git checkout "$GITHUB_SHA" # avoid race condition if branch/tag changes
       - name: Get Submodules
         run: git submodule update --init
-      - name: Install Boost
-        run: brew install boost
+      - name: Try to get cached copy of Boost
+        id: cache-boost
+        uses: actions/cache@v3
+        with:
+          path: vendor/boost
+          key: boost_1_81_0
+      - if: ${{ steps.cache-boost.outputs.cache-hit != 'true' }}
+        name: Download Boost
+        run: curl -L -o boost_1_81_0.tar.gz "https://archives.boost.io/release/1.81.0/source/boost_1_81_0.tar.gz"
+      - if: ${{ steps.cache-boost.outputs.cache-hit != 'true' }}
+        name: Extract Boost
+        run: tar xzf boost_1_81_0.tar.gz && mv boost_1_81_0 vendor/boost
       - name: Try to get cached copy of cmake
         id: cache-cmake
         uses: actions/cache@v3
